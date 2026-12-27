@@ -365,6 +365,8 @@ pub struct AppSettings {
     pub check_updates: bool,
     #[serde(default = "default_true")]
     pub ssh_accept_new_hosts: bool,
+    #[serde(default)]
+    pub ssh_agent_socket: String,
 }
 
 impl Default for AppSettings {
@@ -379,6 +381,7 @@ impl Default for AppSettings {
             git_binary_path: "git".to_string(),
             check_updates: true,
             ssh_accept_new_hosts: true,
+            ssh_agent_socket: String::new(),
         }
     }
 }
@@ -421,6 +424,29 @@ pub struct CustomCommandResult {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SshAgentCandidate {
+    pub id: String,
+    pub label: String,
+    pub socket_path: String,
+    pub source: String,
+    pub key_count: usize,
+    pub key_labels: Vec<String>,
+    pub status: String,
+    pub is_active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshEnvironmentInfo {
+    pub active_socket: Option<String>,
+    pub active_label: Option<String>,
+    pub active_key_count: usize,
+    pub configured_socket: String,
+    pub agents: Vec<SshAgentCandidate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RepoIdentity {
     pub user_name: Option<String>,
     pub user_email: Option<String>,
@@ -433,6 +459,8 @@ pub struct RepoIdentity {
     pub credential_helper: Option<String>,
     pub push_account: Option<String>,
     pub ssh_identity_file: Option<String>,
+    pub ssh_agent_name: Option<String>,
+    pub ssh_agent_key_count: Option<usize>,
     pub warnings: Vec<String>,
 }
 
@@ -445,4 +473,5 @@ pub struct SshTestResult {
     pub account_name: Option<String>,
     pub message: String,
     pub host_key_issue: bool,
+    pub agent_used: Option<String>,
 }

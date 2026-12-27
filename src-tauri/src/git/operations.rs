@@ -10,16 +10,18 @@ use tokio::process::Command as TokioCommand;
 
 use crate::git::parsers::{
     build_single_hunk_patch, build_untracked_diff, compute_activity, detect_language,
-    parse_blame_porcelain, parse_commit_log, parse_credential_fill_username, parse_remote_endpoint,
-    parse_scoped_config, parse_ssh_auth_banner, parse_status_porcelain_v2_z, parse_unified_diff,
-    remote_url_to_web_url,
+    parse_blame_porcelain, parse_commit_log, parse_credential_fill_username,
+    parse_ls_remote_default_branch, parse_remote_endpoint, parse_scoped_config,
+    parse_ssh_auth_banner, parse_status_porcelain_v2_z, parse_unified_diff, remote_url_to_web_url,
 };
 use crate::git::runner::{parse_shell_args, GitRunner};
+use crate::git::ssh_env;
 use crate::models::{
-    ActivityCommitBrief, ActivityData, AnalyticsData, AppError, BlameLine, BranchInfo,
-    CommitDetail, CommitEntry, CommitFileStat, ContributorStat, CustomCommandResult, DiffResult,
-    DiscoveredRepo, HotspotStat, LanguageStat, RefBadge, RemoteInfo, RepoIdentity, RepoSummary,
-    SshTestResult, StashEntry, TagInfo, TrackedRepo, WorkingTreeStatus,
+    ActivityCommitBrief, ActivityData, AnalyticsData, AppError, AppSettings, BlameLine, BranchInfo,
+    CommandLogEntry, CommitDetail, CommitEntry, CommitFileStat, ContributorStat,
+    CustomCommandResult, DiffResult, DiscoveredRepo, HotspotStat, LanguageStat, RefBadge,
+    RemoteInfo, RepoIdentity, RepoSummary, SshTestResult, StashEntry, TagInfo, TrackedRepo,
+    WorkingTreeStatus,
 };
 
 pub fn ensure_safe_relative_path(repo_root: &Path, rel: &str) -> Result<PathBuf, AppError> {
@@ -201,27 +203,79 @@ pub async fn init_repo(
     default_branch: Option<&str>,
     remote_name: Option<&str>,
     remote_url: Option<&str>,
+    pull_remote: bool,
 ) -> Result<String, AppError> {
     fs::create_dir_all(path)?;
     let branch = default_branch
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("main");
-    let init_res = runner
-        .run_allow_codes(path, None, &["init", "-b", branch], None, &[0, 129])
-        .await?;
-    if init_res.exit_code != 0 {
-        runner.run(path, None, &["init"], None).await?;
+
+    if !path.join(".git").exists() {
+        let init_res = runner
+            .run_allow_codes(path, None, &["init", "-b", branch], None, &[0, 129])
+            .await?;
+        if init_res.exit_code != 0 {
+            runner.run(path, None, &["init"], None).await?;
+        }
     }
-    if let (Some(name), Some(url)) = (remote_name, remote_url) {
-        let name = name.trim();
-        let url = url.trim();
-        if !name.is_empty() && !url.is_empty() {
+
+    let r_name = remote_name.map(str::trim).filter(|s| !s.is_empty());
+    let r_url = remote_url.map(str::trim).filter(|s| !s.is_empty());
+
+    if let (Some(name), Some(url)) = (r_name, r_url) {
+        let existing = runner
+            .run_allow_codes(path, None, &["remote", "get-url", name], None, &[0, 2])
+            .await?;
+        if existing.exit_code == 0 {
+            runner
+                .run(path, None, &["remote", "set-url", name, url], None)
+                .await?;
+        } else {
             runner
                 .run(path, None, &["remote", "add", name, url], None)
                 .await?;
         }
+
+        if pull_remote {
+            let ls_out = runner
+                .run_allow_codes(
+                    path,
+                    None,
+                    &["ls-remote", "--symref", "--", url, "HEAD"],
+                    None,
+                    &[0, 128],
+                )
+                .await?;
+            let target_branch = parse_ls_remote_default_branch(&ls_out.stdout)
+                .unwrap_or_else(|| branch.to_string());
+
+            runner.run(path, None, &["fetch", name], None).await?;
+
+            let remote_ref = format!("refs/remotes/{name}/{target_branch}");
+            let has_ref = runner
+                .run_allow_codes(
+                    path,
+                    None,
+                    &["rev-parse", "--verify", "--quiet", &remote_ref],
+                    None,
+                    &[0, 1],
+                )
+                .await?;
+            if has_ref.exit_code == 0 {
+                let tracking = format!("{name}/{target_branch}");
+                runner
+                    .run(
+                        path,
+                        None,
+                        &["checkout", "-B", &target_branch, "--track", &tracking],
+                        None,
+                    )
+                    .await?;
+            }
+        }
     }
+
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     Ok(canonical.to_string_lossy().to_string())
 }
@@ -2182,12 +2236,18 @@ fn expand_tilde(path_str: &str) -> PathBuf {
     PathBuf::from(path_str)
 }
 
-async fn detect_ssh_identity_file(host: &str) -> Option<String> {
-    let mut cmd = TokioCommand::new("ssh");
+async fn detect_ssh_identity_file(host: &str, configured_socket: &str) -> Option<String> {
+    let mut cmd = TokioCommand::new(ssh_env::preferred_ssh_binary());
     cmd.args(["-G", host])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if let Some(path) = ssh_env::get_login_shell_env().path.as_deref() {
+        cmd.env("PATH", path);
+    }
+    if let Some(sock) = ssh_env::resolve_ssh_auth_sock_sync(configured_socket) {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2265,6 +2325,8 @@ pub async fn get_repo_identity(
     let mut credential_helper: Option<String> = None;
     let mut push_account: Option<String> = None;
     let mut ssh_identity_file: Option<String> = None;
+    let mut ssh_agent_name: Option<String> = None;
+    let mut ssh_agent_key_count: Option<usize> = None;
 
     if endpoint.transport == "https" || endpoint.transport == "http" {
         if let Ok(helper_out) = runner
@@ -2310,8 +2372,11 @@ pub async fn get_repo_identity(
         }
     } else if endpoint.transport == "ssh" {
         if let Some(host) = &endpoint.host {
-            ssh_identity_file = detect_ssh_identity_file(host).await;
+            ssh_identity_file = detect_ssh_identity_file(host, runner.ssh_agent_socket()).await;
         }
+        let agent = ssh_env::resolve_ssh_agent_summary(runner.ssh_agent_socket()).await;
+        ssh_agent_name = Some(agent.label);
+        ssh_agent_key_count = agent.key_count;
     }
 
     let mut warnings = Vec::new();
@@ -2329,6 +2394,18 @@ pub async fn get_repo_identity(
     }
     if user_name.is_none() {
         warnings.push("No Git commit author name is configured.".to_string());
+    }
+    if endpoint.transport == "ssh"
+        && ssh_agent_key_count == Some(0)
+        && ssh_identity_file
+            .as_deref()
+            .map(|p| !expand_tilde(p).exists())
+            .unwrap_or(true)
+    {
+        warnings.push(
+            "No SSH keys detected in the active SSH agent (it may be locked) and no default ~/.ssh key file found."
+                .to_string(),
+        );
     }
     if let (Some(acct), Some(name), Some(email)) = (&push_account, &user_name, &user_email) {
         let acct_l = acct.to_ascii_lowercase();
@@ -2356,6 +2433,8 @@ pub async fn get_repo_identity(
         credential_helper,
         push_account,
         ssh_identity_file,
+        ssh_agent_name,
+        ssh_agent_key_count,
         warnings,
     })
 }
@@ -2415,6 +2494,7 @@ pub async fn set_repo_identity(
 pub async fn test_ssh_connection(
     remote_url: &str,
     accept_new_hosts: bool,
+    configured_agent_socket: &str,
 ) -> Result<SshTestResult, AppError> {
     let trimmed = remote_url.trim();
     if trimmed.is_empty() {
@@ -2445,9 +2525,16 @@ pub async fn test_ssh_connection(
         ));
     };
 
+    let agent = ssh_env::resolve_ssh_agent_summary(configured_agent_socket).await;
     let target = format!("{ssh_user}@{host}");
-    let mut cmd = TokioCommand::new("ssh");
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+    let mut cmd = TokioCommand::new(ssh_env::preferred_ssh_binary());
+    if let Some(path) = ssh_env::get_login_shell_env().path.as_deref() {
+        cmd.env("PATH", path);
+    }
+    if let Some(sock) = &agent.socket_path {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]);
     if accept_new_hosts {
         cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
     }
@@ -2464,7 +2551,7 @@ pub async fn test_ssh_connection(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+    let output = tokio::time::timeout(Duration::from_secs(30), cmd.output())
         .await
         .map_err(|_| AppError::Network(format!("SSH connection to {target} timed out")))?
         .map_err(|e| AppError::Git(format!("Failed to execute ssh: {e}")))?;
@@ -2484,7 +2571,7 @@ pub async fn test_ssh_connection(
         .trim()
         .to_string();
 
-    let message = if !first_line.is_empty() {
+    let mut message = if !first_line.is_empty() {
         first_line
     } else if authenticated {
         "SSH authentication succeeded.".to_string()
@@ -2495,6 +2582,15 @@ pub async fn test_ssh_connection(
         )
     };
 
+    if !authenticated && combined.contains("Permission denied (publickey)") {
+        message.push_str(&format!(
+            " (Active SSH agent: {} — {} key(s) visible, status: {}. Check Settings → SSH Agent or unlock your vault.)",
+            agent.label,
+            agent.key_count.unwrap_or(0),
+            agent.status
+        ));
+    }
+
     Ok(SshTestResult {
         host,
         ssh_user,
@@ -2502,5 +2598,67 @@ pub async fn test_ssh_connection(
         account_name,
         message,
         host_key_issue,
+        agent_used: Some(agent.label),
     })
+}
+
+/// Generates a sanitized plain-text diagnostics report without private keys, tokens,
+/// stdout/stderr payloads, or local repository paths.
+pub async fn get_diagnostics(
+    runner: &GitRunner,
+    settings: &AppSettings,
+    recent_logs: &[CommandLogEntry],
+) -> String {
+    let git_ver = detect_git_version(runner)
+        .await
+        .unwrap_or_else(|e| format!("unavailable ({e})"));
+    let ssh_env_info = ssh_env::detect_ssh_agents(&settings.ssh_agent_socket).await;
+
+    let mut lines = vec![
+        format!("GitGud v{}", env!("CARGO_PKG_VERSION")),
+        format!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH),
+        format!("Git: {git_ver}"),
+        format!("SSH accept-new: {}", settings.ssh_accept_new_hosts),
+        format!(
+            "SSH agent mode: {}",
+            if settings.ssh_agent_socket.trim().is_empty() {
+                "auto".to_string()
+            } else {
+                ssh_env::mask_home_path(&settings.ssh_agent_socket)
+            }
+        ),
+        format!(
+            "Active SSH agent: {} ({} keys)",
+            ssh_env_info.active_label.as_deref().unwrap_or("none"),
+            ssh_env_info.active_key_count
+        ),
+    ];
+
+    if !ssh_env_info.agents.is_empty() {
+        lines.push("Detected SSH agents:".to_string());
+        for a in &ssh_env_info.agents {
+            lines.push(format!(
+                "  - {} [{}] {} ({} key(s), {})",
+                a.label,
+                if a.is_active { "active" } else { "idle" },
+                a.socket_path,
+                a.key_count,
+                a.status
+            ));
+        }
+    }
+
+    lines.push("Recent Git commands (command, exit code, duration):".to_string());
+    if recent_logs.is_empty() {
+        lines.push("  (none recorded)".to_string());
+    } else {
+        for entry in recent_logs.iter().rev().take(10).rev() {
+            lines.push(format!(
+                "  - {} [exit {} · {}ms]",
+                entry.command, entry.exit_code, entry.duration_ms
+            ));
+        }
+    }
+
+    lines.join("\n")
 }

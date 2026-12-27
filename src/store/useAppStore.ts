@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { api, subscribeEvents } from '../lib/tauri';
+import { checkForAppUpdate, downloadAndInstallUpdate, type UpdatePhase } from '../lib/updaterClient';
 import { applyPreset, detectPreset, PRESET_VISIBILITY } from '../lib/presets';
 import type {
   ActivityData,
@@ -57,6 +58,8 @@ interface AppStoreState {
   commandLogs: CommandLogEntry[];
   toasts: ToastMessage[];
   updateInfo: UpdateInfo | null;
+  updatePhase: UpdatePhase;
+  updateProgress: number | null;
   gitVersion: string;
 
   init: () => Promise<void>;
@@ -94,6 +97,7 @@ interface AppStoreState {
   removeRepo: (repoId: string) => Promise<void>;
   togglePin: (repoId: string) => Promise<void>;
   checkUpdates: (silent?: boolean) => Promise<void>;
+  installUpdate: () => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -106,6 +110,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   gitBinaryPath: 'git',
   checkUpdates: true,
   sshAcceptNewHosts: true,
+  sshAgentSocket: '',
 };
 
 function applyThemeToDocument(theme: ThemeMode) {
@@ -149,6 +154,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   commandLogs: [],
   toasts: [],
   updateInfo: null,
+  updatePhase: 'idle',
+  updateProgress: null,
   gitVersion: '',
 
   init: async () => {
@@ -398,9 +405,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   checkUpdates: async (silent = false) => {
+    set({ updatePhase: 'checking' });
     try {
-      const info = await api.checkForUpdates();
-      set({ updateInfo: info });
+      const info = await checkForAppUpdate();
+      set({ updateInfo: info, updatePhase: 'idle', updateProgress: null });
       if (!silent) {
         get().pushToast(
           info.hasUpdate ? 'info' : 'success',
@@ -410,7 +418,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         );
       }
     } catch (err) {
+      set({ updatePhase: 'idle', updateProgress: null });
       if (!silent) get().pushToast('error', `Update check failed: ${err}`);
+    }
+  },
+
+  installUpdate: async () => {
+    try {
+      set({ updatePhase: 'downloading', updateProgress: 0 });
+      await downloadAndInstallUpdate((pct, phase) => {
+        set({ updateProgress: pct, updatePhase: phase });
+      });
+      set({ updatePhase: 'idle', updateProgress: null });
+      get().pushToast('success', 'Update installed (preview mode complete)');
+    } catch (err) {
+      set({ updatePhase: 'idle', updateProgress: null });
+      get().pushToast('error', `Auto-update failed: ${err}`);
     }
   },
 }));

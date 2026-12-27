@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -10,11 +10,12 @@ use uuid::Uuid;
 
 use crate::git::operations;
 use crate::git::runner::GitRunner;
+use crate::git::ssh_env;
 use crate::models::{
     ActivityData, AnalyticsData, AppConfig, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CustomCommandResult, DiffResult, DiscoveredRepo,
-    RemoteInfo, RepoIdentity, RepoSummary, SshTestResult, StashEntry, TagInfo, TrackedRepo,
-    UpdateInfo, WorkingTreeStatus,
+    RemoteInfo, RepoIdentity, RepoSummary, SshEnvironmentInfo, SshTestResult, StashEntry, TagInfo,
+    TrackedRepo, UpdateInfo, WorkingTreeStatus,
 };
 use crate::store::ConfigStore;
 use crate::updater;
@@ -28,6 +29,7 @@ pub struct AppState {
     pub config: Arc<RwLock<AppConfig>>,
     pub store: Arc<ConfigStore>,
     pub log_tx: broadcast::Sender<CommandLogEntry>,
+    pub recent_logs: Arc<RwLock<VecDeque<CommandLogEntry>>>,
     pub watcher: RepoWatcher,
 }
 
@@ -38,6 +40,7 @@ impl AppState {
             guard.settings.git_binary_path.clone(),
             Some(self.log_tx.clone()),
             guard.settings.ssh_accept_new_hosts,
+            guard.settings.ssh_agent_socket.clone(),
         )
     }
 
@@ -219,6 +222,7 @@ pub async fn init_repository(
     default_branch: Option<String>,
     remote_name: Option<String>,
     remote_url: Option<String>,
+    pull_remote: Option<bool>,
     custom_name: Option<String>,
 ) -> Result<TrackedRepo, AppError> {
     let runner = state.runner().await;
@@ -228,6 +232,7 @@ pub async fn init_repository(
         default_branch.as_deref(),
         remote_name.as_deref(),
         remote_url.as_deref(),
+        pull_remote.unwrap_or(false),
     )
     .await?;
     add_repo(state, created, custom_name).await
@@ -896,8 +901,28 @@ pub async fn test_ssh_connection(
     state: State<'_, AppState>,
     remote_url: String,
 ) -> Result<SshTestResult, AppError> {
-    let accept_new = state.config.read().await.settings.ssh_accept_new_hosts;
-    operations::test_ssh_connection(&remote_url, accept_new).await
+    let (accept_new, agent_socket) = {
+        let guard = state.config.read().await;
+        (
+            guard.settings.ssh_accept_new_hosts,
+            guard.settings.ssh_agent_socket.clone(),
+        )
+    };
+    operations::test_ssh_connection(&remote_url, accept_new, &agent_socket).await
+}
+
+#[tauri::command]
+pub async fn detect_ssh_agents(state: State<'_, AppState>) -> Result<SshEnvironmentInfo, AppError> {
+    let agent_socket = state.config.read().await.settings.ssh_agent_socket.clone();
+    Ok(ssh_env::detect_ssh_agents(&agent_socket).await)
+}
+
+#[tauri::command]
+pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<String, AppError> {
+    let runner = state.runner().await;
+    let settings = state.config.read().await.settings.clone();
+    let logs: Vec<CommandLogEntry> = state.recent_logs.read().await.iter().cloned().collect();
+    Ok(operations::get_diagnostics(&runner, &settings, &logs).await)
 }
 
 #[tauri::command]

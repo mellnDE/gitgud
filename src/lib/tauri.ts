@@ -19,6 +19,7 @@ import type {
   RemoteInfo,
   RepoIdentity,
   RepoSummary,
+  SshEnvironmentInfo,
   SshTestResult,
   StashEntry,
   TagInfo,
@@ -103,6 +104,7 @@ export const api = {
     defaultBranch?: string;
     remoteName?: string;
     remoteUrl?: string;
+    pullRemote?: boolean;
     customName?: string;
   }) => call<TrackedRepo>('init_repository', params),
   watchRepo: (repoId: string | null) => call<void>('watch_repo', { repoId }),
@@ -207,6 +209,8 @@ export const api = {
   setRepoIdentity: (repoId: string, userName: string, userEmail: string, scope: 'local' | 'global') =>
     call<RepoIdentity>('set_repo_identity', { repoId, userName, userEmail, scope }),
   testSshConnection: (remoteUrl: string) => call<SshTestResult>('test_ssh_connection', { remoteUrl }),
+  detectSshAgents: () => call<SshEnvironmentInfo>('detect_ssh_agents'),
+  getDiagnostics: () => call<string>('get_diagnostics'),
   detectGitVersion: () => call<string>('detect_git_version'),
   openInEditor: (path: string) => call<void>('open_in_editor', { path }),
   openInTerminal: (path: string) => call<void>('open_in_terminal', { path }),

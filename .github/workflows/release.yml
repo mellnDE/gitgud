@@ -52,9 +52,14 @@ jobs:
           | **Windows** | 64-bit (`x64`) | `GitGud_*_x64-setup.exe` / `GitGud_*_x64_en-US.msi` |
           | **Linux** | 64-bit (`x64`) | `.AppImage` / `.deb` / `.rpm` |
 
+          ### In-App Auto-Updates (from `v0.1.2`)
+
+          Starting with `v0.1.2`, **macOS**, **Windows**, and **Linux (AppImage)** update directly inside GitGud (**Settings → GitGud Updates → Install & Restart**).
+          - **macOS**: You only need `xattr -cr` **once** for the initial manual browser download. Future in-app updates do not trigger Gatekeeper quarantine.
+
           ### Unsigned Build Notes
 
-          - **macOS Gatekeeper**: After moving `GitGud.app` to `/Applications`, run once: `xattr -cr /Applications/GitGud.app`
+          - **macOS Gatekeeper (initial manual install only)**: After moving `GitGud.app` to `/Applications`, run once: `xattr -cr /Applications/GitGud.app`
           - **Windows SmartScreen**: Click **More info** → **Run anyway** if prompted.
           EOF
 
@@ -138,19 +143,18 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPIMAGE_EXTRACT_AND_RUN: '1'
-          # Uncomment when code-signing secrets are configured in repository settings:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          # Uncomment when OS code-signing secrets are configured in repository settings:
           # APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           # APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           # APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           # APPLE_ID: ${{ secrets.APPLE_ID }}
           # APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           # APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           releaseId: ${{ needs.create-release.outputs.release_id }}
           uploadUpdaterJson: false
-          uploadUpdaterSignatures: false
+          uploadUpdaterSignatures: true
           retryAttempts: 2
           args: ${{ matrix.args }}
 
@@ -159,10 +163,100 @@ jobs:
     needs: [create-release, build]
     runs-on: ubuntu-latest
     steps:
-      - name: Publish draft release atomically
+      - name: Build latest.json manifest and publish release atomically
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.create-release.outputs.release_id }}
           TAG: ${{ needs.create-release.outputs.tag }}
         run: |
-          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
-          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName,url,assets
+          set -euo pipefail
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > /tmp/release.json
+
+          python3 - <<'PY'
+          import datetime, json, os, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          version = tag.lstrip("v")
+
+          with open("/tmp/release.json", "r", encoding="utf-8") as f:
+              rel = json.load(f)
+
+          assets = {a["name"]: a for a in rel.get("assets", [])}
+          print("Available release assets:", sorted(assets.keys()))
+
+          def pick_pair(candidates):
+              for pred in candidates:
+                  for name, asset in sorted(assets.items()):
+                      if pred(name) and f"{name}.sig" in assets:
+                          return asset, assets[f"{name}.sig"]
+              return None, None
+
+          def download_sig(asset_id):
+              out = subprocess.check_output([
+                  "gh", "api",
+                  "-H", "Accept: application/octet-stream",
+                  f"repos/{repo}/releases/assets/{asset_id}",
+              ])
+              return out.decode("utf-8").strip()
+
+          specs = {
+              "darwin-aarch64": [lambda n: n.endswith("_aarch64.app.tar.gz")],
+              "darwin-x86_64": [lambda n: n.endswith("_x64.app.tar.gz")],
+              "windows-x86_64": [
+                  lambda n: n.endswith("_x64-setup.exe"),
+                  lambda n: n.endswith("_x64_en-US.msi"),
+              ],
+              "linux-x86_64": [
+                  lambda n: n.endswith(".AppImage"),
+                  lambda n: n.endswith(".AppImage.tar.gz"),
+              ],
+          }
+
+          platforms = {}
+          missing = []
+          for plat, preds in specs.items():
+              bundle, sig_asset = pick_pair(preds)
+              if not bundle or not sig_asset:
+                  missing.append(plat)
+                  continue
+              sig = download_sig(sig_asset["id"])
+              if not sig:
+                  missing.append(f"{plat} (empty signature)")
+                  continue
+              url = f"https://github.com/{repo}/releases/download/{tag}/{bundle['name']}"
+              platforms[plat] = {"signature": sig, "url": url}
+              print(f"Mapped {plat} -> {bundle['name']}")
+
+          if missing:
+              print(f"ERROR: Missing updater artifacts/signatures for: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          manifest = {
+              "version": version,
+              "notes": (rel.get("body") or f"GitGud {tag}").strip(),
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          with open("/tmp/latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print("Generated /tmp/latest.json successfully")
+          PY
+
+          OLD_LATEST_ID="$(jq -r '.assets[] | select(.name=="latest.json") | .id' /tmp/release.json | head -n1 || true)"
+          if [ -n "${OLD_LATEST_ID}" ]; then
+            echo "Deleting prior latest.json asset ID ${OLD_LATEST_ID}"
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${OLD_LATEST_ID}"
+          fi
+
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @/tmp/latest.json \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=latest.json" \
+            > /dev/null
+
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" -F draft=false > /dev/null
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,url,assets

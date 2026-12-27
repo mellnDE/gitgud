@@ -671,6 +671,32 @@ pub fn parse_ssh_auth_banner(output: &str) -> (bool, Option<String>) {
     (false, None)
 }
 
+/// Extracts the remote default branch name from `git ls-remote --symref <url> HEAD`.
+pub fn parse_ls_remote_default_branch(stdout: &str) -> Option<String> {
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("ref:") else {
+            continue;
+        };
+        let mut parts = rest.split_whitespace();
+        let Some(ref_name) = parts.next() else {
+            continue;
+        };
+        let Some(target) = parts.next() else {
+            continue;
+        };
+        if target == "HEAD" {
+            if let Some(branch) = ref_name.strip_prefix("refs/heads/") {
+                let b = branch.trim();
+                if !b.is_empty() {
+                    return Some(b.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Detects programming/config language name and chart color from a file path.
 pub fn detect_language(path: &str) -> Option<(&'static str, &'static str)> {
     let p = Path::new(path);

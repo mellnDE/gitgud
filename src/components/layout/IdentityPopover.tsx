@@ -199,6 +199,18 @@ export function IdentityPopover() {
                   )}
                   {transport === 'ssh' && (
                     <div className="col" style={{ gap: 6 }}>
+                      <div className="muted" style={{ fontSize: 11.5 }}>
+                        Agent:{' '}
+                        <strong style={{ color: 'var(--text-primary)' }}>
+                          {repoIdentity.sshAgentName ?? 'None detected'}
+                        </strong>
+                        {repoIdentity.sshAgentKeyCount !== null && (
+                          <span>
+                            {' '}
+                            ({repoIdentity.sshAgentKeyCount} key{repoIdentity.sshAgentKeyCount === 1 ? '' : 's'})
+                          </span>
+                        )}
+                      </div>
                       <button
                         type="button"
                         className="btn btn-sm"
@@ -230,6 +242,9 @@ export function IdentityPopover() {
                             {sshResult.authenticated && sshResult.accountName
                               ? `Authenticated as ${sshResult.accountName}`
                               : sshResult.message}
+                            {sshResult.authenticated && sshResult.agentUsed && (
+                              <span style={{ opacity: 0.85 }}> · via {sshResult.agentUsed}</span>
+                            )}
                           </span>
                         </div>
                       )}

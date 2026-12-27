@@ -267,6 +267,7 @@ export interface AppSettings {
   gitBinaryPath: string;
   checkUpdates: boolean;
   sshAcceptNewHosts: boolean;
+  sshAgentSocket: string;
 }
 
 export interface AppConfig {
@@ -287,6 +288,7 @@ export interface UpdateInfo {
   hasUpdate: boolean;
   releaseUrl: string;
   releaseNotes: string;
+  canInstallInApp?: boolean;
 }
 
 export interface CustomCommandResult {
@@ -295,6 +297,25 @@ export interface CustomCommandResult {
   durationMs: number;
   stdout: string;
   stderr: string;
+}
+
+export interface SshAgentCandidate {
+  id: string;
+  label: string;
+  socketPath: string;
+  source: string;
+  keyCount: number;
+  keyLabels: string[];
+  status: 'ready' | 'empty' | 'locked_or_unavailable' | string;
+  isActive: boolean;
+}
+
+export interface SshEnvironmentInfo {
+  activeSocket: string | null;
+  activeLabel: string | null;
+  activeKeyCount: number;
+  configuredSocket: string;
+  agents: SshAgentCandidate[];
 }
 
 export interface RepoIdentity {
@@ -309,6 +330,8 @@ export interface RepoIdentity {
   credentialHelper: string | null;
   pushAccount: string | null;
   sshIdentityFile: string | null;
+  sshAgentName: string | null;
+  sshAgentKeyCount: number | null;
   warnings: string[];
 }
 
@@ -319,4 +342,5 @@ export interface SshTestResult {
   accountName: string | null;
   message: string;
   hostKeyIssue: boolean;
+  agentUsed: string | null;
 }

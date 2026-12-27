@@ -8,8 +8,9 @@ use tempfile::TempDir;
 use crate::git::operations;
 use crate::git::parsers::{
     build_single_hunk_patch, compute_activity, detect_language, parse_blame_porcelain,
-    parse_commit_log, parse_credential_fill_username, parse_remote_endpoint, parse_scoped_config,
-    parse_ssh_auth_banner, parse_status_porcelain_v2_z, parse_unified_diff, remote_url_to_web_url,
+    parse_commit_log, parse_credential_fill_username, parse_ls_remote_default_branch,
+    parse_remote_endpoint, parse_scoped_config, parse_ssh_auth_banner, parse_status_porcelain_v2_z,
+    parse_unified_diff, remote_url_to_web_url,
 };
 use crate::git::runner::{parse_shell_args, GitRunner};
 use crate::models::{ActivityCommitBrief, AppSettings, RefBadge, TrackedRepo};
@@ -226,7 +227,7 @@ async fn test_end_to_end_git_workflow_and_conflicts() {
     fs::create_dir_all(&bare_path).unwrap();
     fs::create_dir_all(&work_path).unwrap();
 
-    let runner = GitRunner::with_options("git".to_string(), None, true);
+    let runner = GitRunner::with_options("git".to_string(), None, true, String::new());
     runner
         .run(&bare_path, None, &["init", "--bare", "-b", "main"], None)
         .await
@@ -431,8 +432,8 @@ fn test_parse_remote_endpoint_and_identity_helpers() {
         (true, Some("mellnDE".to_string()))
     );
     assert_eq!(
-        parse_ssh_auth_banner("Welcome to GitLab, @marlon!"),
-        (true, Some("marlon".to_string()))
+        parse_ssh_auth_banner("Welcome to GitLab, @alexdev!"),
+        (true, Some("alexdev".to_string()))
     );
     assert_eq!(
         parse_ssh_auth_banner("Hi there, octocat! You've successfully authenticated with the key."),
@@ -443,7 +444,20 @@ fn test_parse_remote_endpoint_and_identity_helpers() {
         (false, None)
     );
 
-    // Ensure v0.1.0 config JSON without sshAcceptNewHosts deserializes cleanly defaulting to true.
+    assert_eq!(
+        parse_ls_remote_default_branch("ref: refs/heads/develop\tHEAD\n0123456789abcdef\tHEAD\n"),
+        Some("develop".to_string())
+    );
+    assert_eq!(
+        parse_ls_remote_default_branch("ref: refs/heads/master HEAD\n"),
+        Some("master".to_string())
+    );
+    assert_eq!(
+        parse_ls_remote_default_branch("0123456789abcdef\tHEAD\n"),
+        None
+    );
+
+    // Ensure v0.1.0 config JSON without sshAcceptNewHosts / sshAgentSocket deserializes cleanly.
     let legacy_json = r#"{
         "theme": "dark",
         "layoutPreset": "standard",
@@ -468,13 +482,56 @@ fn test_parse_remote_endpoint_and_identity_helpers() {
     }"#;
     let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
     assert!(parsed.ssh_accept_new_hosts);
+    assert_eq!(parsed.ssh_agent_socket, "");
+}
+
+#[test]
+fn test_ssh_env_parsers_and_masking() {
+    use crate::git::ssh_env;
+
+    let sample_keys = "\
+256 SHA256:abc123 github (ED25519)
+4096 SHA256:def456 work laptop (RSA)
+The agent has no identities.
+";
+    assert_eq!(
+        ssh_env::parse_ssh_add_list(sample_keys),
+        vec![
+            "ED25519 · github".to_string(),
+            "RSA · work laptop".to_string()
+        ]
+    );
+    assert_eq!(
+        ssh_env::classify_agent_label("/Users/dev/.bitwarden-ssh-agent.sock", "Fallback"),
+        "Bitwarden SSH Agent"
+    );
+    assert_eq!(
+        ssh_env::classify_agent_label(
+            "/Users/dev/Library/Containers/com.bitwarden.desktop/Data/.bitwarden-ssh-agent.sock",
+            "Fallback"
+        ),
+        "Bitwarden SSH Agent (App Store)"
+    );
+    assert_eq!(
+        ssh_env::classify_agent_label("/home/dev/.1password/agent.sock", "Fallback"),
+        "1Password SSH Agent"
+    );
+    assert_eq!(
+        ssh_env::mask_home_path_with_home("/Users/dev/.bitwarden-ssh-agent.sock", "/Users/dev"),
+        "~/.bitwarden-ssh-agent.sock"
+    );
+
+    let env_raw = b"noise\0__GITGUD_ENV_START__\0PATH=/opt/homebrew/bin:/usr/bin\0SSH_AUTH_SOCK=/tmp/agent.sock\0SECRET_TOKEN=ignored\0__GITGUD_ENV_END__\0tail";
+    let env = ssh_env::parse_login_env_bytes(env_raw);
+    assert_eq!(env.path.as_deref(), Some("/opt/homebrew/bin:/usr/bin"));
+    assert_eq!(env.ssh_auth_sock.as_deref(), Some("/tmp/agent.sock"));
 }
 
 #[tokio::test]
 async fn test_repo_identity_get_set_and_unset_local() {
     let tmp = TempDir::new().unwrap();
     let dir = tmp.path();
-    let runner = GitRunner::with_options("git".to_string(), None, true);
+    let runner = GitRunner::with_options("git".to_string(), None, true, String::new());
     setup_repo_with_identity(&runner, dir).await;
     runner
         .run(
@@ -507,11 +564,14 @@ async fn test_repo_identity_get_set_and_unset_local() {
     assert_eq!(initial.user_name_scope.as_deref(), Some("local"));
 
     let updated =
-        operations::set_repo_identity(&runner, &repo, "mellnDE", "marlon@macbook.local", "local")
+        operations::set_repo_identity(&runner, &repo, "mellnDE", "alex@workstation.local", "local")
             .await
             .unwrap();
     assert_eq!(updated.user_name.as_deref(), Some("mellnDE"));
-    assert_eq!(updated.user_email.as_deref(), Some("marlon@macbook.local"));
+    assert_eq!(
+        updated.user_email.as_deref(),
+        Some("alex@workstation.local")
+    );
     assert!(!updated.warnings.is_empty());
 
     // Clear local override cleanly
@@ -520,4 +580,90 @@ async fn test_repo_identity_get_set_and_unset_local() {
         .unwrap();
     // Either inherits global or becomes None; should succeed without error
     let _ = cleared.user_name;
+}
+
+#[tokio::test]
+async fn test_init_repo_pulls_remote_non_main_default_branch() {
+    let tmp = TempDir::new().unwrap();
+    let bare_path = tmp.path().join("remote.git");
+    let seed_path = tmp.path().join("seed");
+    let init_path = tmp.path().join("local-init");
+    fs::create_dir_all(&bare_path).unwrap();
+    fs::create_dir_all(&seed_path).unwrap();
+
+    let runner = GitRunner::with_options("git".to_string(), None, true, String::new());
+    runner
+        .run(&bare_path, None, &["init", "--bare", "-b", "develop"], None)
+        .await
+        .unwrap();
+
+    setup_repo_with_identity(&runner, &seed_path).await;
+    runner
+        .run(&seed_path, None, &["checkout", "-B", "develop"], None)
+        .await
+        .unwrap();
+    fs::write(seed_path.join("hello.txt"), "from remote develop\n").unwrap();
+    runner
+        .run(&seed_path, None, &["add", "hello.txt"], None)
+        .await
+        .unwrap();
+    runner
+        .run(&seed_path, None, &["commit", "-m", "initial develop"], None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &seed_path,
+            None,
+            &[
+                "remote",
+                "add",
+                "origin",
+                bare_path.to_string_lossy().as_ref(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(&seed_path, None, &["push", "-u", "origin", "develop"], None)
+        .await
+        .unwrap();
+
+    let remote_url = bare_path.to_string_lossy().to_string();
+    operations::init_repo(
+        &runner,
+        &init_path,
+        Some("main"),
+        Some("origin"),
+        Some(&remote_url),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let branch_out = runner
+        .run(
+            &init_path,
+            None,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(branch_out.stdout.trim(), "develop");
+
+    let upstream_out = runner
+        .run(
+            &init_path,
+            None,
+            &["rev-parse", "--abbrev-ref", "@{upstream}"],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(upstream_out.stdout.trim(), "origin/develop");
+
+    let pulled = fs::read_to_string(init_path.join("hello.txt")).unwrap();
+    assert_eq!(pulled, "from remote develop\n");
 }

@@ -38,6 +38,9 @@ export function AddRepoModal() {
   const [initBranch, setInitBranch] = useState('main');
   const [initRemoteName, setInitRemoteName] = useState('origin');
   const [initRemoteUrl, setInitRemoteUrl] = useState('');
+  const [initPullRemote, setInitPullRemote] = useState(true);
+  const [initTestingSsh, setInitTestingSsh] = useState(false);
+  const [initSshResult, setInitSshResult] = useState<SshTestResult | null>(null);
 
   useEffect(() => {
     if (addRepoModalOpen) {
@@ -45,6 +48,8 @@ export function AddRepoModal() {
       setDiscovered([]);
       setSelectedPaths(new Set());
       setSshTestResult(null);
+      setInitSshResult(null);
+      setInitPullRemote(true);
     }
   }, [addRepoModalOpen, addRepoInitialTab]);
 
@@ -125,21 +130,33 @@ export function AddRepoModal() {
 
   const handleInit = async () => {
     if (!initPath.trim()) return;
+    const remoteTrimmed = initRemoteUrl.trim();
     setBusy(true);
     try {
       const repo = await api.initRepository({
         path: initPath.trim(),
         defaultBranch: initBranch.trim() || 'main',
-        remoteName: initRemoteUrl.trim() ? initRemoteName.trim() || 'origin' : undefined,
-        remoteUrl: initRemoteUrl.trim() || undefined,
+        remoteName: remoteTrimmed ? initRemoteName.trim() || 'origin' : undefined,
+        remoteUrl: remoteTrimmed || undefined,
+        pullRemote: Boolean(remoteTrimmed) && initPullRemote,
       });
-      pushToast('success', `Initialized ${repo.name}`);
+      pushToast(
+        'success',
+        remoteTrimmed && initPullRemote
+          ? `Initialized ${repo.name} & pulled remote default branch`
+          : `Initialized ${repo.name}`,
+      );
       await afterAdd(repo.id);
     } catch (err) {
       pushToast('error', String(err));
     } finally {
       setBusy(false);
     }
+  };
+
+  const isSshUrl = (url: string) => {
+    const t = url.trim();
+    return t.startsWith('git@') || t.startsWith('ssh://');
   };
 
   return (
@@ -297,7 +314,7 @@ export function AddRepoModal() {
                       setSshTestResult(null);
                     }}
                   />
-                  {(cloneUrl.trim().startsWith('git@') || cloneUrl.trim().startsWith('ssh://')) && (
+                  {isSshUrl(cloneUrl) && (
                     <button
                       type="button"
                       className="btn"
@@ -342,6 +359,9 @@ export function AddRepoModal() {
                     {sshTestResult.authenticated && sshTestResult.accountName
                       ? `Authenticated as ${sshTestResult.accountName} (${sshTestResult.host})`
                       : sshTestResult.message}
+                    {sshTestResult.authenticated && sshTestResult.agentUsed && (
+                      <span style={{ opacity: 0.85 }}> · via {sshTestResult.agentUsed}</span>
+                    )}
                   </span>
                 </div>
               )}
@@ -402,24 +422,108 @@ export function AddRepoModal() {
                 </div>
               </label>
               <label className="field-label">
-                Default Branch
+                Fallback Branch (used if remote is empty or unset)
                 <input className="input" value={initBranch} onChange={(e) => setInitBranch(e.target.value)} />
               </label>
               <div className="row" style={{ gap: 10 }}>
-                <label className="field-label" style={{ width: 120 }}>
+                <label className="field-label" style={{ width: 110 }}>
                   Remote Name
                   <input className="input" value={initRemoteName} onChange={(e) => setInitRemoteName(e.target.value)} />
                 </label>
                 <label className="field-label" style={{ flex: 1 }}>
                   Remote URL (optional)
-                  <input
-                    className="input"
-                    placeholder="git@github.com:user/repo.git"
-                    value={initRemoteUrl}
-                    onChange={(e) => setInitRemoteUrl(e.target.value)}
-                  />
+                  <div className="row">
+                    <input
+                      className="input"
+                      style={{ flex: 1 }}
+                      placeholder="git@github.com:user/repo.git"
+                      value={initRemoteUrl}
+                      onChange={(e) => {
+                        setInitRemoteUrl(e.target.value);
+                        setInitSshResult(null);
+                      }}
+                    />
+                    {isSshUrl(initRemoteUrl) && (
+                      <button
+                        type="button"
+                        className="btn"
+                        disabled={initTestingSsh}
+                        onClick={async () => {
+                          setInitTestingSsh(true);
+                          try {
+                            const res = await api.testSshConnection(initRemoteUrl.trim());
+                            setInitSshResult(res);
+                          } catch (err) {
+                            pushToast('error', String(err));
+                          } finally {
+                            setInitTestingSsh(false);
+                          }
+                        }}
+                      >
+                        <KeyRound size={13} />
+                        {initTestingSsh ? 'Testing…' : 'Test SSH'}
+                      </button>
+                    )}
+                  </div>
                 </label>
               </div>
+              {initSshResult && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    padding: '8px 10px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: initSshResult.authenticated ? 'var(--success-soft)' : 'var(--danger-soft)',
+                    color: initSshResult.authenticated ? 'var(--success-text)' : 'var(--danger-text)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                  }}
+                >
+                  {initSshResult.authenticated ? (
+                    <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  ) : (
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  )}
+                  <span style={{ wordBreak: 'break-word' }}>
+                    {initSshResult.authenticated && initSshResult.accountName
+                      ? `Authenticated as ${initSshResult.accountName} (${initSshResult.host})`
+                      : initSshResult.message}
+                    {initSshResult.authenticated && initSshResult.agentUsed && (
+                      <span style={{ opacity: 0.85 }}> · via {initSshResult.agentUsed}</span>
+                    )}
+                  </span>
+                </div>
+              )}
+              {initRemoteUrl.trim().length > 0 && (
+                <label
+                  className="row"
+                  style={{
+                    alignItems: 'flex-start',
+                    gap: 8,
+                    padding: '8px 10px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: 'var(--bg-elevated)',
+                    border: '1px solid var(--border-subtle)',
+                    cursor: 'pointer',
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    style={{ marginTop: 3 }}
+                    checked={initPullRemote}
+                    onChange={(e) => setInitPullRemote(e.target.checked)}
+                  />
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                    <span style={{ fontSize: 12.5, fontWeight: 540 }}>
+                      Fetch &amp; pull remote default branch
+                    </span>
+                    <span className="muted" style={{ fontSize: 11.5 }}>
+                      Automatically detects the remote&apos;s HEAD branch (e.g. main, master, develop) and sets up tracking.
+                    </span>
+                  </div>
+                </label>
+              )}
             </>
           )}
         </div>

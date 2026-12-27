@@ -5,6 +5,7 @@ mod store;
 mod updater;
 mod watcher;
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +24,8 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(|app| {
             let config_dir = app
                 .path()
@@ -32,21 +35,31 @@ pub fn run() {
             let initial_cfg = store.load();
             let config = Arc::new(RwLock::new(initial_cfg));
             let (log_tx, mut log_rx) = broadcast::channel::<CommandLogEntry>(256);
+            let recent_logs = Arc::new(RwLock::new(VecDeque::<CommandLogEntry>::with_capacity(50)));
 
             let state = AppState {
                 config: Arc::clone(&config),
                 store,
                 log_tx: log_tx.clone(),
+                recent_logs: Arc::clone(&recent_logs),
                 watcher: RepoWatcher::new(),
             };
             app.manage(state);
 
-            // Forward git command logs to frontend
+            // Forward git command logs to frontend and keep bounded ring buffer for diagnostics
             let handle_for_logs = app.handle().clone();
+            let logs_buf = Arc::clone(&recent_logs);
             tauri::async_runtime::spawn(async move {
                 loop {
                     match log_rx.recv().await {
                         Ok(entry) => {
+                            {
+                                let mut buf = logs_buf.write().await;
+                                if buf.len() >= 50 {
+                                    buf.pop_front();
+                                }
+                                buf.push_back(entry.clone());
+                            }
                             let _ = handle_for_logs.emit("git-command-log", &entry);
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => continue,
@@ -63,13 +76,14 @@ pub fn run() {
                 let mut last_run = Instant::now();
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
-                    let (enabled, interval_mins, git_bin, ssh_accept_new, repos) = {
+                    let (enabled, interval_mins, git_bin, ssh_accept_new, ssh_agent_sock, repos) = {
                         let guard = cfg_for_fetch.read().await;
                         (
                             guard.settings.auto_fetch_enabled,
                             guard.settings.auto_fetch_interval_minutes.max(1),
                             guard.settings.git_binary_path.clone(),
                             guard.settings.ssh_accept_new_hosts,
+                            guard.settings.ssh_agent_socket.clone(),
                             guard.repos.clone(),
                         )
                     };
@@ -84,6 +98,7 @@ pub fn run() {
                         git_bin,
                         Some(tx_for_fetch.clone()),
                         ssh_accept_new,
+                        ssh_agent_sock,
                     );
                     for repo in repos {
                         if std::path::Path::new(&repo.path).exists() {
@@ -164,6 +179,8 @@ pub fn run() {
             commands::get_repo_identity,
             commands::set_repo_identity,
             commands::test_ssh_connection,
+            commands::detect_ssh_agents,
+            commands::get_diagnostics,
             commands::detect_git_version,
             commands::open_in_editor,
             commands::open_in_terminal,

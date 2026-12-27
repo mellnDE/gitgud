@@ -8,6 +8,7 @@ use tokio::process::Command;
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::git::ssh_env;
 use crate::models::{AppError, CommandLogEntry};
 
 const MAX_LOG_OUTPUT_BYTES: usize = 8192;
@@ -25,6 +26,7 @@ pub struct GitRunner {
     git_bin: String,
     log_tx: Option<broadcast::Sender<CommandLogEntry>>,
     ssh_accept_new_hosts: bool,
+    ssh_agent_socket: String,
 }
 
 impl GitRunner {
@@ -32,6 +34,7 @@ impl GitRunner {
         git_bin: String,
         log_tx: Option<broadcast::Sender<CommandLogEntry>>,
         ssh_accept_new_hosts: bool,
+        ssh_agent_socket: String,
     ) -> Self {
         let bin = if git_bin.trim().is_empty() {
             "git".to_string()
@@ -42,6 +45,36 @@ impl GitRunner {
             git_bin: bin,
             log_tx,
             ssh_accept_new_hosts,
+            ssh_agent_socket,
+        }
+    }
+
+    pub fn ssh_agent_socket(&self) -> &str {
+        &self.ssh_agent_socket
+    }
+
+    fn apply_env(&self, cmd: &mut Command) {
+        let login = ssh_env::get_login_shell_env();
+        if let Some(path) = login.path.as_deref() {
+            cmd.env("PATH", path);
+        }
+        if let Some(askpass) = login.ssh_askpass.as_deref() {
+            if std::env::var_os("SSH_ASKPASS").is_none() {
+                cmd.env("SSH_ASKPASS", askpass);
+            }
+        }
+        if let Some(req) = login.ssh_askpass_require.as_deref() {
+            if std::env::var_os("SSH_ASKPASS_REQUIRE").is_none() {
+                cmd.env("SSH_ASKPASS_REQUIRE", req);
+            }
+        }
+        if let Some(gnupg) = login.gnupghome.as_deref() {
+            if std::env::var_os("GNUPGHOME").is_none() {
+                cmd.env("GNUPGHOME", gnupg);
+            }
+        }
+        if let Some(sock) = ssh_env::resolve_ssh_auth_sock_sync(&self.ssh_agent_socket) {
+            cmd.env("SSH_AUTH_SOCK", sock);
         }
     }
 
@@ -86,6 +119,7 @@ impl GitRunner {
             return true;
         }
         let mut cmd = Command::new(&self.git_bin);
+        self.apply_env(&mut cmd);
         cmd.current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
@@ -122,6 +156,7 @@ impl GitRunner {
             && !self.has_custom_ssh_command(cwd).await;
 
         let mut cmd = Command::new(&self.git_bin);
+        self.apply_env(&mut cmd);
         cmd.current_dir(cwd)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("LC_ALL", "C")
@@ -133,8 +168,10 @@ impl GitRunner {
             .arg("core.pager=cat");
 
         if inject_ssh_tofu {
-            cmd.arg("-c")
-                .arg("core.sshCommand=ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes");
+            let ssh_bin = ssh_env::preferred_ssh_binary();
+            cmd.arg("-c").arg(format!(
+                "core.sshCommand={ssh_bin} -o StrictHostKeyChecking=accept-new -o BatchMode=yes"
+            ));
         }
 
         cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -200,6 +237,10 @@ impl GitRunner {
             if msg.contains("Host key verification failed") {
                 msg.push_str(
                     "\n\nHint: Run \"ssh -T git@<host>\" in Terminal or use \"Test SSH\" in GitGud. If the server key changed, remove the old entry from ~/.ssh/known_hosts.",
+                );
+            } else if msg.contains("Permission denied (publickey)") {
+                msg.push_str(
+                    "\n\nHint: Verify your SSH agent is unlocked (e.g. Bitwarden / 1Password / ssh-agent), check Settings → SSH Agent, or run \"Test SSH\".",
                 );
             }
             return Err(AppError::Git(msg));

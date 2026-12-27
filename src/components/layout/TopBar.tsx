@@ -16,7 +16,7 @@ import {
   Terminal,
   TerminalSquare,
 } from 'lucide-react';
-import { api, openExternalUrl, openFolderInOs } from '../../lib/tauri';
+import { api, openFolderInOs } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { BranchInfo } from '../../types/git';
 import { CustomizeViewPopover } from './CustomizeViewPopover';
@@ -35,6 +35,7 @@ export function TopBar() {
     updateInfo,
     setConsoleOpen,
     setCommandPaletteOpen,
+    setSettingsModalOpen,
     cycleTheme,
     fetchAll,
     runRepoAction,
@@ -216,8 +217,8 @@ export function TopBar() {
           <button
             type="button"
             className="btn btn-sm btn-success"
-            onClick={() => openExternalUrl(updateInfo.releaseUrl)}
-            title="Open new GitGud release on GitHub"
+            onClick={() => setSettingsModalOpen(true)}
+            title="Open Settings to install update"
           >
             <Sparkles size={12} />
             <span>v{updateInfo.latestVersion}</span>

@@ -16,6 +16,7 @@ import type {
   RemoteInfo,
   RepoIdentity,
   RepoSummary,
+  SshEnvironmentInfo,
   SshTestResult,
   StashEntry,
   TagInfo,
@@ -73,6 +74,7 @@ let mockConfig: AppConfig = {
     gitBinaryPath: 'git',
     checkUpdates: true,
     sshAcceptNewHosts: true,
+    sshAgentSocket: '',
   },
 };
 
@@ -89,11 +91,13 @@ const mockIdentities: Record<string, RepoIdentity> = {
     credentialHelper: null,
     pushAccount: null,
     sshIdentityFile: '~/.ssh/id_ed25519',
+    sshAgentName: 'Bitwarden SSH Agent',
+    sshAgentKeyCount: 2,
     warnings: [],
   },
   'repo-api': {
-    userName: 'Marlon',
-    userEmail: 'marlon@macbook.local',
+    userName: 'Alex Dev',
+    userEmail: 'alex@workstation.local',
     userNameScope: 'local',
     userEmailScope: 'local',
     remoteName: 'origin',
@@ -103,8 +107,10 @@ const mockIdentities: Record<string, RepoIdentity> = {
     credentialHelper: 'osxkeychain',
     pushAccount: 'mellnDE',
     sshIdentityFile: null,
+    sshAgentName: null,
+    sshAgentKeyCount: null,
     warnings: [
-      'Commit email "marlon@macbook.local" looks like a local machine address. Git hosts link commits by email, so it may not appear under your online account.',
+      'Commit email "alex@workstation.local" looks like a local machine address. Git hosts link commits by email, so it may not appear under your online account.',
     ],
   },
 };
@@ -1049,9 +1055,57 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         accountName: 'mellnDE',
         message: `Hi mellnDE! You've successfully authenticated, but ${host} does not provide shell access.`,
         hostKeyIssue: false,
+        agentUsed: 'Bitwarden SSH Agent',
       };
       return result as T;
     }
+    case 'detect_ssh_agents': {
+      const info: SshEnvironmentInfo = {
+        activeSocket: '~/.bitwarden-ssh-agent.sock',
+        activeLabel: 'Bitwarden SSH Agent',
+        activeKeyCount: 2,
+        configuredSocket: mockConfig.settings.sshAgentSocket,
+        agents: [
+          {
+            id: '/Users/dev/.bitwarden-ssh-agent.sock',
+            label: 'Bitwarden SSH Agent',
+            socketPath: '~/.bitwarden-ssh-agent.sock',
+            source: 'login_shell',
+            keyCount: 2,
+            keyLabels: ['ED25519 · github', 'ED25519 · work'],
+            status: 'ready',
+            isActive:
+              !mockConfig.settings.sshAgentSocket ||
+              mockConfig.settings.sshAgentSocket === '/Users/dev/.bitwarden-ssh-agent.sock',
+          },
+          {
+            id: '/tmp/ssh-agent.sock',
+            label: 'System SSH Agent',
+            socketPath: '/tmp/ssh-agent.sock',
+            source: 'process',
+            keyCount: 0,
+            keyLabels: [],
+            status: 'empty',
+            isActive: mockConfig.settings.sshAgentSocket === '/tmp/ssh-agent.sock',
+          },
+        ],
+      };
+      return info as T;
+    }
+    case 'get_diagnostics':
+      return [
+        'GitGud v0.1.2',
+        'OS: macos (aarch64)',
+        'Git: git version 2.56.1 (preview)',
+        `SSH accept-new: ${mockConfig.settings.sshAcceptNewHosts}`,
+        `SSH agent mode: ${mockConfig.settings.sshAgentSocket || 'auto'}`,
+        'Active SSH agent: Bitwarden SSH Agent (2 keys)',
+        'Detected SSH agents:',
+        '  - Bitwarden SSH Agent [active] ~/.bitwarden-ssh-agent.sock (2 key(s), ready)',
+        '  - System SSH Agent [idle] /tmp/ssh-agent.sock (0 key(s), empty)',
+        'Recent Git commands (command, exit code, duration):',
+        '  - git fetch --all --prune --tags [exit 0 · 412ms]',
+      ].join('\n') as T;
     case 'detect_git_version':
       return 'git version 2.56.1 (preview)' as T;
     case 'open_in_editor':
@@ -1060,11 +1114,12 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return undefined as T;
     case 'check_for_updates':
       return {
-        currentVersion: '0.1.1',
-        latestVersion: '0.1.1',
+        currentVersion: '0.1.2',
+        latestVersion: '0.1.2',
         hasUpdate: false,
         releaseUrl: 'https://github.com/mellnDE/gitgud/releases/latest',
         releaseNotes: '',
+        canInstallInApp: true,
       } as UpdateInfo as T;
     default:
       throw new Error(`Unsupported mock command: ${cmd}`);

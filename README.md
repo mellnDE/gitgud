@@ -37,19 +37,24 @@ Pre-built binaries are published automatically on the [GitHub Releases](https://
 | **Windows** | 64-bit (`x64`) | `GitGud_*_x64-setup.exe` / `GitGud_*_x64_en-US.msi` |
 | **Linux** | 64-bit (`x64`) | `.AppImage` / `.deb` / `.rpm` |
 
-### Prerequisites
+### Prerequisites & SSH Agents
 
-GitGud uses your system `git` installation so your existing SSH keys, `ssh-agent`, GPG commit signing, `.gitconfig`, and Git Credential Manager work automatically.
+GitGud uses your system `git` installation so your existing SSH keys, GPG commit signing, `.gitconfig`, and Git Credential Manager work seamlessly.
 
-### Unsigned Build Notes (macOS & Windows)
+- **Automatic SSH Agent Discovery**: On macOS and Linux, GitGud imports `SSH_AUTH_SOCK` and `PATH` from your login shell and auto-detects running sockets from **Bitwarden**, **1Password**, **Secretive**, **GNOME Keyring**, and **GPG Agent** (selectable under **Settings → SSH Agent**). On Windows, GitGud uses `C:\Windows\System32\OpenSSH\ssh.exe` when available so named-pipe agents (Bitwarden / 1Password / OpenSSH) work out of the box.
+- **SSH Host Keys**: New SSH host keys are accepted automatically on first connection (`StrictHostKeyChecking=accept-new`) while still blocking changed keys (configurable in **Settings**).
 
-Community builds are currently unsigned (no paid Apple Developer or Windows Authenticode certificate yet):
+### In-App Updates & Unsigned Build Notes
 
-- **macOS Gatekeeper**: After dragging `GitGud.app` into `/Applications`, run once in Terminal:
+Starting with **`v0.1.2`**, GitGud supports signed **in-app auto-updates** (**Settings → GitGud Updates → Install & Restart**) for **macOS**, **Windows**, and **Linux (AppImage)**:
+
+- **macOS Gatekeeper (first manual install only)**: After dragging `GitGud.app` into `/Applications`, run once in Terminal:
   ```bash
   xattr -cr /Applications/GitGud.app
   ```
+  Subsequent in-app updates do not set the browser quarantine flag, so `xattr -cr` does not need to be repeated.
 - **Windows SmartScreen**: Click **More info** → **Run anyway** on the initial installer prompt.
+- **Linux (`.deb` / `.rpm`)**: In-app update check links directly to the GitHub Release page for package manager upgrades.
 
 ---
 
