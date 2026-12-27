@@ -2,7 +2,7 @@ import {
   Activity,
   Archive,
   BarChart3,
-  FileClock,
+  FileCode2,
   GitBranch,
   GitCommitHorizontal,
   GitGraph,
@@ -39,7 +39,7 @@ export function RepoTabs() {
     { id: 'activity', label: 'Activity', icon: Activity, visible: vis.activity },
     { id: 'branches', label: 'Branches & Remotes', icon: GitBranch, visible: vis.branches },
     { id: 'stashes', label: 'Stashes', icon: Archive, visible: vis.stashes },
-    { id: 'files', label: 'Files & Blame', icon: FileClock, visible: vis.files },
+    { id: 'files', label: 'Files', icon: FileCode2, visible: vis.files },
     { id: 'analytics', label: 'Analytics', icon: BarChart3, visible: vis.analytics },
   ];
 

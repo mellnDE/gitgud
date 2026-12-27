@@ -19,7 +19,7 @@ export const PRESET_VISIBILITY: Record<Exclude<LayoutPreset, 'custom'>, ModuleVi
     activity: true,
     branches: true,
     stashes: true,
-    files: false,
+    files: true,
     analytics: false,
     commandLog: true,
     dashboardHeatmap: true,

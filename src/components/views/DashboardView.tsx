@@ -17,6 +17,7 @@ import {
 import { formatRelativeTime } from '../../lib/format';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
+import { DayContributionsFeed } from './DayContributionsFeed';
 import { HeatmapGrid } from './HeatmapGrid';
 
 type FilterKind = 'all' | 'dirty' | 'ahead' | 'behind' | 'conflicts';
@@ -30,6 +31,7 @@ export function DashboardView() {
     combinedActivity,
     fetchingAll,
     selectRepo,
+    openCommitInGraph,
     fetchAll,
     cancelBusyAction,
     refreshSummaries,
@@ -47,10 +49,12 @@ export function DashboardView() {
   const [layout, setLayout] = useState<'cards' | 'table'>('cards');
   const [query, setQuery] = useState('');
   const [busyRepo, setBusyRepo] = useState<string | null>(null);
+  const [selectedDate, setSelectedDate] = useState<string | null>(null);
 
   const vis = settings.visibility;
 
   const repoMeta = useMemo(() => new Map(repos.map((r) => [r.id, r])), [repos]);
+  const repoColors = useMemo(() => new Map(repos.map((r) => [r.id, r.color])), [repos]);
   const repoOrder = useMemo(() => new Map(repos.map((r, i) => [r.id, i])), [repos]);
 
   const rows = useMemo(() => {
@@ -180,7 +184,21 @@ export function DashboardView() {
                 <span>More</span>
               </div>
             </div>
-            <HeatmapGrid days={combinedActivity.heatmap} compact />
+            <HeatmapGrid
+              days={combinedActivity.heatmap}
+              selectedDate={selectedDate}
+              onSelectDate={(d) => setSelectedDate((prev) => (prev === d ? null : d))}
+              compact
+            />
+            {selectedDate && (
+              <DayContributionsFeed
+                date={selectedDate}
+                commits={combinedActivity.commitsByDate[selectedDate] ?? []}
+                repoColors={repoColors}
+                onClear={() => setSelectedDate(null)}
+                onSelectCommit={(repoId, sha) => openCommitInGraph(repoId, sha)}
+              />
+            )}
           </div>
         )}
 

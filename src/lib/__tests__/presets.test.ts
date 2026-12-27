@@ -11,7 +11,7 @@ describe('layout presets', () => {
 
   it('reports custom when a single module toggle deviates', () => {
     const vis = applyPreset('standard');
-    vis.analytics = true;
+    vis.stashes = false;
     expect(detectPreset(vis)).toBe('custom');
   });
 });

@@ -14,6 +14,9 @@ import type {
   DiscoveredRepo,
   HeatmapDay,
   RemoteInfo,
+  RepoBrowseOverview,
+  RepoFileContent,
+  RepoFileEntry,
   RepoIdentity,
   RepoSummary,
   SshEnvironmentInfo,
@@ -21,7 +24,7 @@ import type {
   StashEntry,
   TagInfo,
   TrackedRepo,
-  UpdateInfo,
+  UpdateCheckResult,
   WorkingTreeStatus,
 } from '../types/git';
 import { PRESET_VISIBILITY } from './presets';
@@ -74,6 +77,8 @@ let mockConfig: AppConfig = {
     preferredEditor: 'code',
     gitBinaryPath: 'git',
     checkUpdates: true,
+    allowCanaryUpdates: false,
+    uiZoom: 1.0,
     sshAcceptNewHosts: true,
     sshAgentSocket: '',
     repoSort: 'custom',
@@ -558,6 +563,7 @@ function buildMockActivity(combined: boolean): ActivityData {
         shortSha: `${iso.slice(5, 7)}${iso.slice(8, 10)}a0${k}`,
         repoId: k % 2 === 0 ? 'repo-gitgud' : 'repo-api',
         repoName: k % 2 === 0 ? 'gitgud' : 'cloud-api',
+        branch: k % 2 === 0 ? (k === 0 ? 'feat/hunk-staging' : 'main') : 'main',
         author: k % 3 === 0 ? 'Hannah K.' : 'mellnDE',
         subject:
           k === 0
@@ -1175,7 +1181,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
     case 'get_diagnostics':
       return [
-        'GitGud v0.1.4',
+        'GitGud v0.1.5',
         'OS: macos (aarch64)',
         'Git: git version 2.56.1 (preview)',
         `Auto-fetch: enabled=${mockConfig.settings.autoFetchEnabled} (interval=${mockConfig.settings.autoFetchIntervalMinutes}m, include_ssh=${mockConfig.settings.autoFetchSsh})`,
@@ -1195,15 +1201,158 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     case 'open_in_terminal':
       emitLog(null, `open (${cmd}): ${args.path}`);
       return undefined as T;
-    case 'check_for_updates':
-      return {
-        currentVersion: '0.1.4',
-        latestVersion: '0.1.4',
-        hasUpdate: false,
-        releaseUrl: 'https://github.com/mellnDE/gitgud/releases/latest',
-        releaseNotes: '',
-        canInstallInApp: true,
-      } as UpdateInfo as T;
+    case 'browse_repo_files': {
+      const source = args.source === 'remote' ? 'remote' : 'local';
+      const subpath = String(args.subpath || '').replace(/^\/+|\/+$/g, '');
+      const localReadme = `# GitGud
+
+A fast, visual, cross-platform Git GUI & multi-repo project manager built with **Tauri v2**, **Rust**, and **React 19**.
+
+> Local preview: includes uncommitted changes in \`docs/shortcuts.md\` and \`src/styles/global.css\`.
+
+## Features
+
+- Side-by-side diffs with **per-hunk staging**
+- Interactive commit graph with deterministic lane colors
+- **Files** repository browser with Local vs. Remote toggle
+- Dual-channel auto-updater (**Stable** and **Canary**)
+
+\`\`\`bash
+pnpm install
+pnpm tauri dev
+\`\`\`
+
+| Shortcut | Action |
+| --- | --- |
+| \`⌘/Ctrl + K\` | Command Palette |
+| \`⌘/Ctrl + +/−/0\` | Resize UI scale |
+| \`⌘/Ctrl + B\` | Toggle Sidebar |
+
+Learn more at [mellnDE/gitgud](https://github.com/mellnDE/gitgud).
+`;
+      const remoteReadme = `# GitGud
+
+A fast, visual, cross-platform Git GUI & multi-repo project manager built with **Tauri v2**, **Rust**, and **React 19**.
+
+> Remote view (\`origin/feat/hunk-staging\`): clean snapshot from your last fetch.
+
+## Features
+
+- Side-by-side diffs with **per-hunk staging**
+- Interactive commit graph with deterministic lane colors
+- Activity heatmap with daily contribution feed
+
+\`\`\`bash
+pnpm install
+pnpm tauri dev
+\`\`\`
+`;
+      const rootEntries: RepoFileEntry[] = [
+        { name: 'docs', path: 'docs', isDir: true, size: 0, lastCommitSha: 'a8f31c2', lastCommitSubject: 'docs: add keyboard shortcut reference', lastCommitTime: NOW - 1800, status: source === 'local' ? '?' : null },
+        { name: 'src', path: 'src', isDir: true, size: 0, lastCommitSha: 'b7d10e4', lastCommitSubject: 'feat(files): add Local vs Remote repo browser', lastCommitTime: NOW - 7200, status: source === 'local' ? 'M' : null },
+        { name: 'src-tauri', path: 'src-tauri', isDir: true, size: 0, lastCommitSha: 'c6a92f1', lastCommitSubject: 'feat(updater): support dual stable and canary channels', lastCommitTime: NOW - DAY, status: source === 'local' ? 'M' : null },
+        { name: 'package.json', path: 'package.json', isDir: false, size: 1248, lastCommitSha: 'c6a92f1', lastCommitSubject: 'chore(release): bump version to 0.1.5', lastCommitTime: NOW - DAY, status: null },
+        { name: 'README.md', path: 'README.md', isDir: false, size: 1940, lastCommitSha: 'd5e81b3', lastCommitSubject: 'docs: update feature overview', lastCommitTime: NOW - DAY * 2, status: source === 'local' ? 'M' : null },
+      ];
+      const srcEntries: RepoFileEntry[] = [
+        { name: 'components', path: 'src/components', isDir: true, size: 0, lastCommitSha: 'b7d10e4', lastCommitSubject: 'feat(activity): add Gitea-style day feed', lastCommitTime: NOW - 3600, status: source === 'local' ? 'M' : null },
+        { name: 'lib', path: 'src/lib', isDir: true, size: 0, lastCommitSha: 'c6a92f1', lastCommitSubject: 'feat(updater): add canary channel client', lastCommitTime: NOW - DAY, status: null },
+        { name: 'App.tsx', path: 'src/App.tsx', isDir: false, size: 3920, lastCommitSha: 'b7d10e4', lastCommitSubject: 'feat(zoom): add Cmd/Ctrl +/- UI scaling', lastCommitTime: NOW - 5400, status: null },
+      ];
+      const docsEntries: RepoFileEntry[] = [
+        { name: 'shortcuts.md', path: 'docs/shortcuts.md', isDir: false, size: 680, lastCommitSha: null, lastCommitSubject: null, lastCommitTime: null, status: '?' },
+      ];
+      const entries =
+        subpath === 'src'
+          ? srcEntries
+          : subpath === 'docs'
+            ? source === 'local'
+              ? docsEntries
+              : []
+            : source === 'remote'
+              ? rootEntries.filter((e) => e.name !== 'docs')
+              : rootEntries;
+      const overview: RepoBrowseOverview = {
+        source,
+        resolvedRef: source === 'remote' ? 'origin/feat/hunk-staging' : 'feat/hunk-staging',
+        remoteRefAvailable: true,
+        remoteBranchLabel: 'origin/feat/hunk-staging',
+        currentPath: subpath,
+        entries,
+        readmePath: subpath === '' ? 'README.md' : null,
+        readmeContent: subpath === '' ? (source === 'remote' ? remoteReadme : localReadme) : null,
+        description: 'A fast, visual, cross-platform Git GUI & multi-repo project manager built with Tauri v2, Rust, and React.',
+        webUrl: 'https://github.com/mellnDE/gitgud',
+        branchCount: 4,
+        tagCount: 5,
+        fileCount: 57,
+        languages: [
+          { language: 'TypeScript', color: '#3b82f6', files: 34, bytes: 148000, percentage: 46.2 },
+          { language: 'Rust', color: '#f97316', files: 12, bytes: 109000, percentage: 34.1 },
+          { language: 'CSS', color: '#38bdf8', files: 3, bytes: 38000, percentage: 11.9 },
+          { language: 'JSON', color: '#94a3b8', files: 6, bytes: 16000, percentage: 5.0 },
+        ],
+        ahead: 2,
+        behind: 1,
+      };
+      return overview as T;
+    }
+    case 'read_repo_file': {
+      const source = args.source === 'remote' ? 'remote' : 'local';
+      const filePath = String(args.filePath || 'src/App.tsx');
+      const content =
+        filePath.endsWith('.json')
+          ? `{\n  "name": "gitgud",\n  "version": "0.1.5",\n  "private": true\n}\n`
+          : `import { useEffect } from 'react';\nimport { TitleBar } from './components/layout/TitleBar';\nimport { useAppStore } from './store/useAppStore';\n\n// Viewing ${source.toUpperCase()} version of ${filePath}\nexport function App() {\n  const { init, adjustUiZoom } = useAppStore();\n  useEffect(() => {\n    init();\n  }, [init]);\n  return <TitleBar />;\n}\n`;
+      const result: RepoFileContent = {
+        path: filePath,
+        source,
+        resolvedRef: source === 'remote' ? 'origin/feat/hunk-staging' : 'feat/hunk-staging',
+        isBinary: false,
+        truncated: false,
+        size: content.length,
+        lineCount: content.trimEnd().split('\n').length,
+        language: filePath.endsWith('.json') ? 'JSON' : filePath.endsWith('.md') ? 'Markdown' : 'TypeScript',
+        content,
+      };
+      return result as T;
+    }
+    case 'set_ui_zoom':
+      return undefined as T;
+    case 'check_for_updates': {
+      const includeCanary = Boolean(args.includeCanary);
+      const res: UpdateCheckResult = {
+        currentVersion: '0.1.5',
+        currentChannel: 'stable',
+        stable: {
+          channel: 'stable',
+          currentVersion: '0.1.5',
+          latestVersion: '0.1.5',
+          hasUpdate: false,
+          canSwitch: false,
+          releaseUrl: 'https://github.com/mellnDE/gitgud/releases/tag/v0.1.5',
+          releaseNotes: 'Current stable release.',
+          canInstallInApp: true,
+          available: true,
+        },
+        canary: includeCanary
+          ? {
+              channel: 'canary',
+              currentVersion: '0.1.5',
+              latestVersion: '0.1.6-canary.1',
+              hasUpdate: true,
+              canSwitch: true,
+              releaseUrl: 'https://github.com/mellnDE/gitgud/releases/tag/v0.1.6-canary.1',
+              releaseNotes: 'Bleeding-edge build from canary branch.',
+              canInstallInApp: true,
+              available: true,
+            }
+          : null,
+      };
+      return res as T;
+    }
+    case 'install_channel_update':
+      return undefined as T;
     default:
       throw new Error(`Unsupported mock command: ${cmd}`);
   }

@@ -84,7 +84,15 @@ function GraphCellSvg({ row, width }: { row: CommitGraphRow; width: number }) {
 }
 
 export function CommitGraphView() {
-  const { activeRepoId, refreshNonce, runRepoAction, askConfirm, pushToast } = useAppStore();
+  const {
+    activeRepoId,
+    refreshNonce,
+    pendingCommitSha,
+    clearPendingCommitSha,
+    runRepoAction,
+    askConfirm,
+    pushToast,
+  } = useAppStore();
 
   const [commits, setCommits] = useState<CommitEntry[]>([]);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
@@ -95,6 +103,12 @@ export function CommitGraphView() {
   const [detail, setDetail] = useState<CommitDetail | null>(null);
   const [selectedFile, setSelectedFile] = useState<string | null>(null);
   const [fileDiff, setFileDiff] = useState<DiffResult | null>(null);
+
+  useEffect(() => {
+    if (!pendingCommitSha) return;
+    setSelectedSha(pendingCommitSha);
+    clearPendingCommitSha();
+  }, [pendingCommitSha, clearPendingCommitSha]);
 
   useEffect(() => {
     if (!activeRepoId) return;

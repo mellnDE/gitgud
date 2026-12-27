@@ -16,6 +16,13 @@ function heatLevel(count: number): string {
   return 'var(--heat-4)';
 }
 
+const WEEKDAY_LABELS: Array<{ row: number; label: string }> = [
+  { row: 0, label: 'Mon' },
+  { row: 2, label: 'Wed' },
+  { row: 4, label: 'Fri' },
+  { row: 6, label: 'Sun' },
+];
+
 export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props) {
   const [hover, setHover] = useState<{ day: HeatmapDay; x: number; y: number } | null>(null);
 
@@ -24,12 +31,14 @@ export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props
   const cell = compact ? 10 : 12;
   const gap = compact ? 2 : 3;
   const step = cell + gap;
+  const labelOffset = compact ? 0 : 28;
+  const topOffset = compact ? 0 : 16;
 
   const firstDate = new Date(days[0].date + 'T00:00:00');
   const startPad = (firstDate.getDay() + 6) % 7; // Monday = 0
   const weeks = Math.ceil((startPad + days.length) / 7);
-  const width = weeks * step;
-  const height = 7 * step + (compact ? 0 : 18);
+  const width = labelOffset + weeks * step;
+  const height = topOffset + 7 * step;
 
   const monthLabels: Array<{ x: number; label: string }> = [];
   let prevMonth = -1;
@@ -40,7 +49,7 @@ export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props
       const m = dt.getMonth();
       if (m !== prevMonth && (dt.getDate() <= 7 || idx === 0)) {
         const col = Math.floor((startPad + idx) / 7);
-        const x = col * step;
+        const x = labelOffset + col * step;
         if (x - lastLabelX >= 28) {
           monthLabels.push({
             x,
@@ -58,6 +67,18 @@ export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props
       <div className="heatmap-wrap">
         <svg width={width} height={height} role="img" aria-label="Commit activity heatmap">
           {!compact &&
+            WEEKDAY_LABELS.map((w) => (
+              <text
+                key={w.label}
+                x={0}
+                y={topOffset + w.row * step + cell - 2}
+                fill="var(--text-muted)"
+                fontSize={9.5}
+              >
+                {w.label}
+              </text>
+            ))}
+          {!compact &&
             monthLabels.map((ml, i) => (
               <text
                 key={`${ml.label}-${i}`}
@@ -73,8 +94,8 @@ export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props
             const slot = startPad + idx;
             const col = Math.floor(slot / 7);
             const row = slot % 7;
-            const x = col * step;
-            const y = row * step + (compact ? 0 : 16);
+            const x = labelOffset + col * step;
+            const y = topOffset + row * step;
             const isSelected = selectedDate === day.date;
             return (
               <rect
@@ -86,7 +107,7 @@ export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props
                 rx={2}
                 fill={heatLevel(day.count)}
                 stroke={isSelected ? 'var(--accent)' : 'transparent'}
-                strokeWidth={isSelected ? 1.5 : 0}
+                strokeWidth={isSelected ? 1.75 : 0}
                 style={{ cursor: onSelectDate ? 'pointer' : 'default' }}
                 onClick={() => onSelectDate?.(day.date)}
                 onMouseEnter={() => setHover({ day, x, y })}
@@ -100,7 +121,7 @@ export function HeatmapGrid({ days, selectedDate, onSelectDate, compact }: Props
         <div
           style={{
             position: 'absolute',
-            left: Math.min(hover.x, Math.max(0, width - 190)),
+            left: Math.min(Math.max(0, hover.x), Math.max(0, width - 210)),
             top: Math.max(0, hover.y - 34),
             padding: '4px 8px',
             borderRadius: 6,

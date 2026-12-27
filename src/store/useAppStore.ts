@@ -1,6 +1,11 @@
 import { create } from 'zustand';
 import { api, subscribeEvents } from '../lib/tauri';
-import { checkForAppUpdate, downloadAndInstallUpdate, type UpdatePhase } from '../lib/updaterClient';
+import {
+  checkForAppUpdates,
+  downloadAndInstallChannelUpdate,
+  type UpdateChannel,
+  type UpdatePhase,
+} from '../lib/updaterClient';
 import { applyPreset, detectPreset, PRESET_VISIBILITY } from '../lib/presets';
 import type {
   ActivityData,
@@ -13,7 +18,7 @@ import type {
   RepoTab,
   ThemeMode,
   TrackedRepo,
-  UpdateInfo,
+  UpdateCheckResult,
   WorkingTreeStatus,
 } from '../types/git';
 
@@ -42,6 +47,7 @@ interface AppStoreState {
   settings: AppSettings;
   activeRepoId: string | null;
   activeTab: RepoTab;
+  pendingCommitSha: string | null;
   workingTree: WorkingTreeStatus | null;
   repoIdentity: RepoIdentity | null;
   combinedActivity: ActivityData | null;
@@ -59,7 +65,8 @@ interface AppStoreState {
 
   commandLogs: CommandLogEntry[];
   toasts: ToastMessage[];
-  updateInfo: UpdateInfo | null;
+  updateResult: UpdateCheckResult | null;
+  updatingChannel: UpdateChannel | null;
   updatePhase: UpdatePhase;
   updateProgress: number | null;
   gitVersion: string;
@@ -72,6 +79,8 @@ interface AppStoreState {
   bumpRefresh: () => void;
 
   selectRepo: (repoId: string | null) => Promise<void>;
+  openCommitInGraph: (repoId: string, sha: string) => Promise<void>;
+  clearPendingCommitSha: () => void;
   setActiveTab: (tab: RepoTab) => void;
   setSidebarCollapsed: (v: boolean) => void;
   setConsoleOpen: (v: boolean) => void;
@@ -89,6 +98,8 @@ interface AppStoreState {
   clearLogs: () => void;
 
   updateSettings: (patch: Partial<AppSettings>) => Promise<void>;
+  setUiZoom: (scale: number) => Promise<void>;
+  adjustUiZoom: (delta: number) => Promise<void>;
   toggleVisibility: (key: keyof ModuleVisibility) => Promise<void>;
   selectPreset: (preset: Exclude<LayoutPreset, 'custom'>) => Promise<void>;
   cycleTheme: () => Promise<void>;
@@ -105,7 +116,7 @@ interface AppStoreState {
   removeRepo: (repoId: string) => Promise<void>;
   togglePin: (repoId: string) => Promise<void>;
   checkUpdates: (silent?: boolean) => Promise<void>;
-  installUpdate: () => Promise<void>;
+  installUpdate: (channel: UpdateChannel) => Promise<void>;
 }
 
 const DEFAULT_SETTINGS: AppSettings = {
@@ -118,6 +129,8 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferredEditor: 'code',
   gitBinaryPath: 'git',
   checkUpdates: true,
+  allowCanaryUpdates: false,
+  uiZoom: 1.0,
   sshAcceptNewHosts: true,
   sshAgentSocket: '',
   identityProfiles: [],
@@ -149,6 +162,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   settings: DEFAULT_SETTINGS,
   activeRepoId: null,
   activeTab: 'changes',
+  pendingCommitSha: null,
   workingTree: null,
   repoIdentity: null,
   combinedActivity: null,
@@ -166,7 +180,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   commandLogs: [],
   toasts: [],
-  updateInfo: null,
+  updateResult: null,
+  updatingChannel: null,
   updatePhase: 'idle',
   updateProgress: null,
   gitVersion: '',
@@ -174,15 +189,22 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   init: async () => {
     try {
       const cfg = await api.getConfig();
-      applyThemeToDocument(cfg.settings.theme);
-      set({ repos: cfg.repos, settings: cfg.settings, initialized: true });
+      const clampedZoom = Math.min(1.5, Math.max(0.75, cfg.settings.uiZoom || 1.0));
+      const mergedSettings: AppSettings = {
+        ...DEFAULT_SETTINGS,
+        ...cfg.settings,
+        uiZoom: clampedZoom,
+      };
+      applyThemeToDocument(mergedSettings.theme);
+      api.setUiZoom(clampedZoom).catch(() => {});
+      set({ repos: cfg.repos, settings: mergedSettings, initialized: true });
       await get().refreshSummaries();
       get().refreshCombinedActivity();
       api
         .detectGitVersion()
         .then((v) => set({ gitVersion: v }))
         .catch(() => {});
-      if (cfg.settings.checkUpdates) {
+      if (mergedSettings.checkUpdates) {
         get().checkUpdates(true);
       }
     } catch (err) {
@@ -289,6 +311,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
+  openCommitInGraph: async (repoId, sha) => {
+    set({ pendingCommitSha: sha, activeTab: 'graph' });
+    if (get().activeRepoId !== repoId) {
+      await get().selectRepo(repoId);
+    }
+  },
+  clearPendingCommitSha: () => set({ pendingCommitSha: null }),
+
   setActiveTab: (tab) => set({ activeTab: tab }),
   setSidebarCollapsed: (v) => set({ sidebarCollapsed: v }),
   setConsoleOpen: (v) => set({ consoleOpen: v }),
@@ -331,6 +361,18 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } catch (err) {
       get().pushToast('error', `Failed to save settings: ${err}`);
     }
+  },
+
+  setUiZoom: async (scale) => {
+    const clamped = Math.round(Math.min(1.5, Math.max(0.75, scale)) * 100) / 100;
+    await api.setUiZoom(clamped).catch(() => {});
+    await get().updateSettings({ uiZoom: clamped });
+  },
+
+  adjustUiZoom: async (delta) => {
+    const cur = get().settings.uiZoom || 1.0;
+    const next = Math.round((cur + delta) * 10) / 10;
+    await get().setUiZoom(next);
   },
 
   toggleVisibility: async (key) => {
@@ -486,15 +528,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   checkUpdates: async (silent = false) => {
     set({ updatePhase: 'checking' });
     try {
-      const info = await checkForAppUpdate();
-      set({ updateInfo: info, updatePhase: 'idle', updateProgress: null });
+      const includeCanary = Boolean(get().settings.allowCanaryUpdates);
+      const res = await checkForAppUpdates(includeCanary);
+      set({ updateResult: res, updatePhase: 'idle', updateProgress: null });
       if (!silent) {
-        get().pushToast(
-          info.hasUpdate ? 'info' : 'success',
-          info.hasUpdate
-            ? `GitGud v${info.latestVersion} is available`
-            : `You are up to date (v${info.currentVersion})`,
-        );
+        const stableNew = res.stable.hasUpdate;
+        const canaryNew = Boolean(includeCanary && res.canary?.hasUpdate);
+        if (stableNew && canaryNew) {
+          get().pushToast(
+            'info',
+            `Updates available: Stable v${res.stable.latestVersion} · Canary v${res.canary!.latestVersion}`,
+          );
+        } else if (canaryNew) {
+          get().pushToast('info', `Canary v${res.canary!.latestVersion} is available`);
+        } else if (stableNew) {
+          get().pushToast('info', `GitGud v${res.stable.latestVersion} is available`);
+        } else {
+          get().pushToast('success', `You are up to date (v${res.currentVersion})`);
+        }
       }
     } catch (err) {
       set({ updatePhase: 'idle', updateProgress: null });
@@ -502,16 +553,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  installUpdate: async () => {
+  installUpdate: async (channel) => {
     try {
-      set({ updatePhase: 'downloading', updateProgress: 0 });
-      await downloadAndInstallUpdate((pct, phase) => {
+      set({ updatingChannel: channel, updatePhase: 'downloading', updateProgress: 0 });
+      await downloadAndInstallChannelUpdate(channel, (pct, phase) => {
         set({ updateProgress: pct, updatePhase: phase });
       });
-      set({ updatePhase: 'idle', updateProgress: null });
-      get().pushToast('success', 'Update installed (preview mode complete)');
+      set({ updatingChannel: null, updatePhase: 'idle', updateProgress: null });
+      get().pushToast(
+        'success',
+        `${channel === 'canary' ? 'Canary' : 'Stable'} update installed (preview mode complete)`,
+      );
     } catch (err) {
-      set({ updatePhase: 'idle', updateProgress: null });
+      set({ updatingChannel: null, updatePhase: 'idle', updateProgress: null });
       get().pushToast('error', `Auto-update failed: ${err}`);
     }
   },

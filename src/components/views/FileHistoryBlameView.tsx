@@ -14,16 +14,29 @@ function blameAgeColor(ts: number): string {
   return 'var(--border-strong)';
 }
 
-export function FileHistoryBlameView() {
+interface Props {
+  initialFilePath?: string | null;
+  initialMode?: 'blame' | 'history';
+}
+
+export function FileHistoryBlameView({ initialFilePath = null, initialMode = 'blame' }: Props = {}) {
   const { activeRepoId, refreshNonce } = useAppStore();
   const [files, setFiles] = useState<string[]>([]);
   const [query, setQuery] = useState('');
-  const [selectedFile, setSelectedFile] = useState<string | null>(null);
-  const [mode, setMode] = useState<'blame' | 'history'>('blame');
+  const [selectedFile, setSelectedFile] = useState<string | null>(initialFilePath);
+  const [mode, setMode] = useState<'blame' | 'history'>(initialMode);
   const [blame, setBlame] = useState<BlameLine[]>([]);
   const [history, setHistory] = useState<CommitEntry[]>([]);
   const [selectedSha, setSelectedSha] = useState<string | null>(null);
   const [diff, setDiff] = useState<DiffResult | null>(null);
+
+  useEffect(() => {
+    if (initialFilePath) setSelectedFile(initialFilePath);
+  }, [initialFilePath]);
+
+  useEffect(() => {
+    setMode(initialMode);
+  }, [initialMode]);
 
   useEffect(() => {
     if (!activeRepoId) return;
@@ -31,7 +44,7 @@ export function FileHistoryBlameView() {
       .listTrackedFiles(activeRepoId)
       .then((list) => {
         setFiles(list);
-        if (!selectedFile && list[0]) setSelectedFile(list[0]);
+        setSelectedFile((prev) => prev ?? list[0] ?? null);
       })
       .catch(() => setFiles([]));
   }, [activeRepoId, refreshNonce]);

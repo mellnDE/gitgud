@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ClipboardCopy, Download, ExternalLink, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { ClipboardCopy, Download, ExternalLink, Minus, Pencil, Plus, RefreshCw, RotateCcw, Trash2, X } from 'lucide-react';
 import { api, openExternalUrl } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { IdentityProfile, SshEnvironmentInfo, ThemeMode } from '../../types/git';
@@ -12,8 +12,11 @@ export function SettingsModal() {
     setSettingsModalOpen,
     settings,
     updateSettings,
+    setUiZoom,
+    adjustUiZoom,
     gitVersion,
-    updateInfo,
+    updateResult,
+    updatingChannel,
     updatePhase,
     updateProgress,
     checkUpdates,
@@ -176,21 +179,60 @@ export function SettingsModal() {
         </div>
 
         <div className="modal-body" style={{ maxHeight: '72vh', overflowY: 'auto' }}>
-          <label className="field-label">
-            Appearance Theme
-            <div className="segmented" style={{ width: 'fit-content' }}>
-              {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+          <div className="row-between" style={{ gap: 12, flexWrap: 'wrap' }}>
+            <label className="field-label">
+              Appearance Theme
+              <div className="segmented" style={{ width: 'fit-content' }}>
+                {(['dark', 'light', 'system'] as ThemeMode[]).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    className={settings.theme === t ? 'active' : ''}
+                    onClick={() => updateSettings({ theme: t })}
+                  >
+                    {t.charAt(0).toUpperCase() + t.slice(1)}
+                  </button>
+                ))}
+              </div>
+            </label>
+
+            <div className="field-label">
+              <span>Interface Scale (⌘/Ctrl +/−/0)</span>
+              <div className="row" style={{ gap: 4 }}>
                 <button
-                  key={t}
                   type="button"
-                  className={settings.theme === t ? 'active' : ''}
-                  onClick={() => updateSettings({ theme: t })}
+                  className="btn btn-sm"
+                  aria-label="Zoom out"
+                  disabled={(settings.uiZoom || 1) <= 0.75}
+                  onClick={() => adjustUiZoom(-0.1)}
                 >
-                  {t.charAt(0).toUpperCase() + t.slice(1)}
+                  <Minus size={12} />
                 </button>
-              ))}
+                <span className="mono tabular" style={{ minWidth: 44, textAlign: 'center', fontSize: 12 }}>
+                  {Math.round((settings.uiZoom || 1) * 100)}%
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  aria-label="Zoom in"
+                  disabled={(settings.uiZoom || 1) >= 1.5}
+                  onClick={() => adjustUiZoom(0.1)}
+                >
+                  <Plus size={12} />
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  aria-label="Reset zoom"
+                  title="Reset scale to 100%"
+                  disabled={Math.round((settings.uiZoom || 1) * 100) === 100}
+                  onClick={() => setUiZoom(1.0)}
+                >
+                  <RotateCcw size={12} />
+                </button>
+              </div>
             </div>
-          </label>
+          </div>
 
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div className="toggle-row" onClick={() => updateSettings({ autoFetchEnabled: !settings.autoFetchEnabled })}>
@@ -615,66 +657,163 @@ export function SettingsModal() {
             </div>
           </div>
 
-          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <div className="row-between" style={{ gap: 10, flexWrap: 'wrap' }}>
               <div>
-                <div style={{ fontWeight: 540 }}>GitGud Updates</div>
+                <div className="row" style={{ gap: 7 }}>
+                  <span style={{ fontWeight: 540 }}>GitGud Updates</span>
+                  <span
+                    className={`badge ${
+                      updateResult?.currentChannel === 'canary' ? 'badge-warning' : 'badge-neutral'
+                    }`}
+                  >
+                    v{updateResult?.currentVersion ?? '0.1.5'} ·{' '}
+                    {updateResult?.currentChannel === 'canary' ? 'Canary' : 'Stable'}
+                  </span>
+                </div>
                 <div className="muted" style={{ fontSize: 11.5 }}>
-                  Current version: v{updateInfo?.currentVersion ?? '0.1.4'}
-                  {updateInfo?.hasUpdate && ` · v${updateInfo.latestVersion} available`}
+                  Signed in-app updates for macOS, Windows, and Linux (AppImage).
                 </div>
               </div>
-              <div className="row" style={{ gap: 6 }}>
-                {updateInfo?.hasUpdate && updateInfo.canInstallInApp && (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-success"
-                      disabled={isUpdating}
-                      onClick={installUpdate}
-                    >
-                      <Download size={12} />
-                      {isUpdating ? 'Updating…' : 'Install & Restart'}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => openExternalUrl(updateInfo.releaseUrl)}
-                      title="Open GitHub Release page"
-                    >
-                      <ExternalLink size={12} />
-                      Release Page
-                    </button>
-                  </>
-                )}
-                {updateInfo?.hasUpdate && !updateInfo.canInstallInApp && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-success"
-                    onClick={() => openExternalUrl(updateInfo.releaseUrl)}
-                  >
-                    <Download size={12} />
-                    Download
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={updatePhase === 'checking' || isUpdating}
-                  onClick={() => checkUpdates(false)}
-                >
-                  <RefreshCw size={12} className={updatePhase === 'checking' ? 'spin' : ''} /> Check Now
-                </button>
-              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={updatePhase === 'checking' || isUpdating}
+                onClick={() => checkUpdates(false)}
+              >
+                <RefreshCw size={12} className={updatePhase === 'checking' ? 'spin' : ''} /> Check Now
+              </button>
             </div>
+
+            <div
+              className="toggle-row"
+              onClick={() => {
+                const next = !settings.allowCanaryUpdates;
+                updateSettings({ allowCanaryUpdates: next }).then(() => checkUpdates(true));
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 540 }}>Allow canary releases</div>
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  Include bleeding-edge builds from the <span className="mono">canary</span> branch when checking for updates.
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.allowCanaryUpdates}
+                aria-label="Allow canary releases"
+                className={`toggle-switch ${settings.allowCanaryUpdates ? 'on' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  const next = !settings.allowCanaryUpdates;
+                  updateSettings({ allowCanaryUpdates: next }).then(() => checkUpdates(true));
+                }}
+              >
+                <span className="toggle-thumb" />
+              </button>
+            </div>
+
+            {/* Channel rows */}
+            {updateResult && (
+              <div className="col" style={{ gap: 6 }}>
+                {[
+                  { info: updateResult.stable, label: 'Stable Channel', key: 'stable' as const },
+                  ...(settings.allowCanaryUpdates && updateResult.canary
+                    ? [{ info: updateResult.canary, label: 'Canary Channel', key: 'canary' as const }]
+                    : []),
+                ].map(({ info, label, key }) => {
+                  const isCurrentMatch =
+                    info.available && info.latestVersion === updateResult.currentVersion;
+                  const actionLabel = info.hasUpdate
+                    ? key === 'canary'
+                      ? 'Install Canary'
+                      : 'Install Stable'
+                    : key === 'canary'
+                      ? 'Switch to Canary'
+                      : 'Switch to Stable';
+                  return (
+                    <div key={key} className="update-channel-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div className="row" style={{ gap: 6 }}>
+                          <strong style={{ fontSize: 12 }}>{label}</strong>
+                          <span
+                            className={`badge ${
+                              key === 'canary' ? 'badge-warning' : 'badge-neutral'
+                            } mono`}
+                            style={{ fontSize: 10 }}
+                          >
+                            {info.available ? `v${info.latestVersion}` : 'unavailable'}
+                          </span>
+                          {isCurrentMatch && (
+                            <span className="badge badge-success" style={{ fontSize: 10 }}>
+                              Installed
+                            </span>
+                          )}
+                          {!isCurrentMatch && info.hasUpdate && (
+                            <span className="badge badge-accent" style={{ fontSize: 10 }}>
+                              Update
+                            </span>
+                          )}
+                        </div>
+                        <div className="muted" style={{ fontSize: 11, marginTop: 2 }}>
+                          {!info.available
+                            ? key === 'canary'
+                              ? 'No canary prerelease published yet.'
+                              : 'Release metadata currently unreachable.'
+                            : isCurrentMatch
+                              ? 'Running this exact build.'
+                              : info.hasUpdate
+                                ? `Newer ${key} build available.`
+                                : `Switch from v${updateResult.currentVersion} to v${info.latestVersion}.`}
+                        </div>
+                      </div>
+                      <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                        {info.available && info.canSwitch && info.canInstallInApp && (
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${key === 'stable' && info.hasUpdate ? 'btn-success' : 'btn-primary'}`}
+                            disabled={isUpdating}
+                            onClick={() => installUpdate(key)}
+                          >
+                            <Download size={12} />
+                            {isUpdating && updatingChannel === key ? 'Updating…' : actionLabel}
+                          </button>
+                        )}
+                        {info.available && info.canSwitch && !info.canInstallInApp && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-success"
+                            onClick={() => openExternalUrl(info.releaseUrl)}
+                          >
+                            <Download size={12} />
+                            Download
+                          </button>
+                        )}
+                        {info.available && (
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            title={`Open ${label} release notes`}
+                            onClick={() => openExternalUrl(info.releaseUrl)}
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {isUpdating && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
                 <div className="muted" style={{ fontSize: 11.5 }}>
                   {updatePhase === 'downloading'
                     ? updateProgress !== null
-                      ? `Downloading update… ${updateProgress}%`
-                      : 'Downloading update…'
+                      ? `Downloading ${updatingChannel === 'canary' ? 'Canary' : 'Stable'} update… ${updateProgress}%`
+                      : `Downloading ${updatingChannel === 'canary' ? 'Canary' : 'Stable'} update…`
                     : updatePhase === 'installing'
                       ? 'Installing update…'
                       : 'Restarting GitGud…'}
@@ -692,7 +831,7 @@ export function SettingsModal() {
                     style={{
                       height: '100%',
                       width: `${updateProgress ?? 100}%`,
-                      background: 'var(--success)',
+                      background: updatingChannel === 'canary' ? 'var(--warning)' : 'var(--success)',
                       transition: 'width 160ms ease',
                     }}
                   />

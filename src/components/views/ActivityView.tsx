@@ -1,15 +1,18 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { ActivityData } from '../../types/git';
+import { DayContributionsFeed } from './DayContributionsFeed';
 import { HeatmapGrid } from './HeatmapGrid';
 
 export function ActivityView() {
-  const { activeRepoId, refreshNonce } = useAppStore();
+  const { activeRepoId, repos, refreshNonce, openCommitInGraph } = useAppStore();
   const [scope, setScope] = useState<'repo' | 'all'>('repo');
   const [bucketMode, setBucketMode] = useState<'daily' | 'weekly' | 'monthly'>('weekly');
   const [data, setData] = useState<ActivityData | null>(null);
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
+
+  const repoColors = useMemo(() => new Map(repos.map((r) => [r.id, r.color])), [repos]);
 
   useEffect(() => {
     const loader =
@@ -77,7 +80,14 @@ export function ActivityView() {
 
         <div className="panel-card col" style={{ gap: 12 }}>
           <div className="row-between">
-            <strong style={{ fontSize: 13 }}>Contribution Heatmap</strong>
+            <div className="row" style={{ gap: 10 }}>
+              <strong style={{ fontSize: 13 }}>Contribution Heatmap</strong>
+              {!selectedDate && (
+                <span className="muted" style={{ fontSize: 11.5 }}>
+                  Click any square to inspect daily contributions
+                </span>
+              )}
+            </div>
             <div className="heatmap-legend">
               <span>Less</span>
               {['--heat-0', '--heat-1', '--heat-2', '--heat-3', '--heat-4'].map((c) => (
@@ -92,30 +102,13 @@ export function ActivityView() {
             onSelectDate={(d) => setSelectedDate((prev) => (prev === d ? null : d))}
           />
           {selectedDate && (
-            <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
-              <div className="row-between" style={{ marginBottom: 8 }}>
-                <span style={{ fontSize: 12, fontWeight: 600 }}>
-                  Commits on <span className="mono">{selectedDate}</span> ({selectedCommits.length})
-                </span>
-                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelectedDate(null)}>
-                  Clear
-                </button>
-              </div>
-              {selectedCommits.length === 0 ? (
-                <div className="muted" style={{ fontSize: 12 }}>No commits recorded on this day.</div>
-              ) : (
-                <div className="col" style={{ gap: 4 }}>
-                  {selectedCommits.map((c) => (
-                    <div key={`${c.repoId}-${c.sha}`} className="row" style={{ fontSize: 12 }}>
-                      <span className="badge badge-neutral">{c.repoName}</span>
-                      <span className="mono muted">{c.shortSha}</span>
-                      <span className="truncate" style={{ flex: 1 }}>{c.subject}</span>
-                      <span className="muted">{c.author}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
+            <DayContributionsFeed
+              date={selectedDate}
+              commits={selectedCommits}
+              repoColors={repoColors}
+              onClear={() => setSelectedDate(null)}
+              onSelectCommit={(repoId, sha) => openCommitInGraph(repoId, sha)}
+            />
           )}
         </div>
 

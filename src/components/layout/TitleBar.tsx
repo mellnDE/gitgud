@@ -24,10 +24,11 @@ export function TitleBar() {
     workingTree,
     settings,
     sidebarCollapsed,
-    updateInfo,
+    updateResult,
     setSidebarCollapsed,
     setCommandPaletteOpen,
     setSettingsModalOpen,
+    setUiZoom,
     cycleTheme,
   } = useAppStore();
 
@@ -170,17 +171,37 @@ export function TitleBar() {
       </div>
 
       <div className="titlebar-right" data-tauri-drag-region>
-        {updateInfo?.hasUpdate && (
+        {Math.round((settings.uiZoom || 1) * 100) !== 100 && (
           <button
             type="button"
-            className="btn btn-sm btn-success titlebar-update-btn"
-            onClick={() => setSettingsModalOpen(true)}
-            title="Open Settings to install update"
+            className="btn btn-sm btn-ghost titlebar-zoom-btn tabular"
+            onClick={() => setUiZoom(1.0)}
+            title="Click to reset UI scale (⌘/Ctrl+0)"
           >
-            <Sparkles size={11} />
-            <span>v{updateInfo.latestVersion}</span>
+            {Math.round((settings.uiZoom || 1) * 100)}%
           </button>
         )}
+
+        {(() => {
+          const stableUpd = updateResult?.stable.hasUpdate ? updateResult.stable : null;
+          const canaryUpd =
+            settings.allowCanaryUpdates && updateResult?.canary?.hasUpdate
+              ? updateResult.canary
+              : null;
+          const target = canaryUpd && !stableUpd ? canaryUpd : stableUpd ?? canaryUpd;
+          if (!target) return null;
+          return (
+            <button
+              type="button"
+              className="btn btn-sm btn-success titlebar-update-btn"
+              onClick={() => setSettingsModalOpen(true)}
+              title="Open Settings to install update"
+            >
+              <Sparkles size={11} />
+              <span>v{target.latestVersion}</span>
+            </button>
+          );
+        })()}
 
         <button
           type="button"

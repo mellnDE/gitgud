@@ -40,6 +40,7 @@ export function Sidebar() {
   const [query, setQuery] = useState('');
   const [addMenuOpen, setAddMenuOpen] = useState(false);
   const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [hoveredRepoId, setHoveredRepoId] = useState<string | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; pos: 'before' | 'after' } | null>(null);
 
@@ -50,6 +51,7 @@ export function Sidebar() {
     return () => {
       dragCleanupRef.current?.();
       dragCleanupRef.current = null;
+      document.body.classList.remove('is-reordering-repos');
     };
   }, []);
 
@@ -122,6 +124,8 @@ export function Sidebar() {
 
     dragCleanupRef.current?.();
     let currentTarget: { id: string; pos: 'before' | 'after' } | null = null;
+    document.body.classList.add('is-reordering-repos');
+    setHoveredRepoId(null);
     setDragId(repoId);
     setDropTarget(null);
 
@@ -146,15 +150,21 @@ export function Sidebar() {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('blur', onCancel);
+      document.body.classList.remove('is-reordering-repos');
       dragCleanupRef.current = null;
     };
 
-    const onUp = () => {
+    const finishDrag = (applyReorder: boolean) => {
       cleanup();
       const target = currentTarget;
       setDragId(null);
       setDropTarget(null);
-      if (!target || target.id === repoId) return;
+      setHoveredRepoId(null);
+      if (document.activeElement instanceof HTMLElement) {
+        document.activeElement.blur();
+      }
+      if (!applyReorder || !target || target.id === repoId) return;
 
       const ids = useAppStore.getState().repos.map((r) => r.id);
       const fromIdx = ids.indexOf(repoId);
@@ -167,15 +177,13 @@ export function Sidebar() {
       reorderRepos(ids);
     };
 
-    const onCancel = () => {
-      cleanup();
-      setDragId(null);
-      setDropTarget(null);
-    };
+    const onUp = () => finishDrag(true);
+    const onCancel = () => finishDrag(false);
 
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('blur', onCancel);
     dragCleanupRef.current = cleanup;
   };
 
@@ -184,6 +192,7 @@ export function Sidebar() {
     const dirtyCount = sum ? sum.stagedCount + sum.unstagedCount + sum.untrackedCount : 0;
     const hasConflicts = (sum?.conflictCount ?? 0) > 0;
     const isActive = activeRepoId === repo.id;
+    const isHovered = hoveredRepoId === repo.id && !dragId;
     const isDragging = dragId === repo.id;
     const isDropBefore = dropTarget?.id === repo.id && dropTarget.pos === 'before';
     const isDropAfter = dropTarget?.id === repo.id && dropTarget.pos === 'after';
@@ -218,9 +227,13 @@ export function Sidebar() {
         tabIndex={0}
         data-repo-id={repo.id}
         data-repo-group={group}
-        className={`repo-nav-item ${isActive ? 'active' : ''} ${isDragging ? 'dragging' : ''} ${
-          isDropBefore ? 'drop-before' : ''
-        } ${isDropAfter ? 'drop-after' : ''}`}
+        className={`repo-nav-item ${isActive ? 'active' : ''} ${isHovered ? 'is-hovered' : ''} ${
+          isDragging ? 'dragging' : ''
+        } ${isDropBefore ? 'drop-before' : ''} ${isDropAfter ? 'drop-after' : ''}`}
+        onPointerEnter={() => {
+          if (!dragId) setHoveredRepoId(repo.id);
+        }}
+        onPointerLeave={() => setHoveredRepoId((prev) => (prev === repo.id ? null : prev))}
         onClick={() => selectRepo(repo.id)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
@@ -344,7 +357,7 @@ export function Sidebar() {
         </div>
       )}
 
-      <div className="sidebar-repos">
+      <div className="sidebar-repos" onPointerLeave={() => setHoveredRepoId(null)}>
         {pinned.length > 0 && (
           <>
             {!sidebarCollapsed && (

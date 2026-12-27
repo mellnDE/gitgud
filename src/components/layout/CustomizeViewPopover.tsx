@@ -13,7 +13,7 @@ const MODULE_TOGGLES: Array<{ key: keyof ModuleVisibility; label: string; group:
   { key: 'activity', label: 'Activity Heatmap', group: 'tabs' },
   { key: 'branches', label: 'Branches, Remotes & Tags', group: 'tabs' },
   { key: 'stashes', label: 'Stash Manager', group: 'tabs' },
-  { key: 'files', label: 'File History & Blame', group: 'tabs' },
+  { key: 'files', label: 'Files & Code Browser', group: 'tabs' },
   { key: 'analytics', label: 'Repo Analytics', group: 'tabs' },
   { key: 'commandLog', label: 'Command Log Console', group: 'tabs' },
   { key: 'dashboardHeatmap', label: 'Combined Heatmap Banner', group: 'dashboard' },

@@ -166,6 +166,7 @@ export interface ActivityCommitBrief {
   author: string;
   subject: string;
   timestamp: number;
+  branch?: string | null;
 }
 
 export interface ActivityData {
@@ -276,6 +277,8 @@ export interface AppSettings {
   preferredEditor: string;
   gitBinaryPath: string;
   checkUpdates: boolean;
+  allowCanaryUpdates: boolean;
+  uiZoom: number;
   sshAcceptNewHosts: boolean;
   sshAgentSocket: string;
   identityProfiles: IdentityProfile[];
@@ -294,13 +297,71 @@ export interface DiscoveredRepo {
   alreadyTracked: boolean;
 }
 
-export interface UpdateInfo {
+export interface ChannelUpdateInfo {
+  channel: 'stable' | 'canary' | string;
   currentVersion: string;
   latestVersion: string;
   hasUpdate: boolean;
+  canSwitch: boolean;
   releaseUrl: string;
   releaseNotes: string;
-  canInstallInApp?: boolean;
+  canInstallInApp: boolean;
+  available: boolean;
+}
+
+export interface UpdateCheckResult {
+  currentVersion: string;
+  currentChannel: 'stable' | 'canary' | string;
+  stable: ChannelUpdateInfo;
+  canary: ChannelUpdateInfo | null;
+}
+
+export interface UpdateProgressEvent {
+  channel: 'stable' | 'canary' | string;
+  phase: 'downloading' | 'installing' | 'restarting' | string;
+  percent: number | null;
+}
+
+export interface RepoFileEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  lastCommitSha: string | null;
+  lastCommitSubject: string | null;
+  lastCommitTime: number | null;
+  status: string | null;
+}
+
+export interface RepoBrowseOverview {
+  source: 'local' | 'remote' | string;
+  resolvedRef: string;
+  remoteRefAvailable: boolean;
+  remoteBranchLabel: string | null;
+  currentPath: string;
+  entries: RepoFileEntry[];
+  readmePath: string | null;
+  readmeContent: string | null;
+  description: string;
+  webUrl: string | null;
+  branchCount: number;
+  tagCount: number;
+  fileCount: number;
+  languages: LanguageStat[];
+  ahead: number;
+  behind: number;
+}
+
+export interface RepoFileContent {
+  path: string;
+  source: 'local' | 'remote' | string;
+  resolvedRef: string;
+  isBinary: boolean;
+  truncated: boolean;
+  size: number;
+  lineCount: number;
+  language: string;
+  content: string;
 }
 
 export interface CustomCommandResult {

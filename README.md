@@ -15,13 +15,13 @@ A fast, visual, cross-platform Git GUI and multi-repository project manager for 
 - **Changes & Diff Viewer**: Stage/unstage individual files or individual hunks, switch between **Unified** and **Side-by-Side (Split)** diffs with syntax highlighting, compose commits with Conventional Commit prefixes, and amend previous commits.
 - **Conflict Assistant**: Highlights conflicted files during merge/rebase/cherry-pick with one-click *Use Ours*, *Use Theirs*, *Open in Editor*, *Mark Resolved*, and *Continue / Abort*.
 - **Interactive Commit Graph**: Smooth SVG branch & merge lane tree with ref badges, branch filtering, search, commit inspector with inline file diffs, plus *Create Branch*, *Create Tag*, *Cherry-Pick*, *Revert*, and *Reset (Soft / Mixed / Hard)*.
-- **Activity Graph & Contribution Heatmap**: 52-week GitHub-style calendar heatmap (per repository or across **all tracked projects combined**), clickable day drilldown, commit frequency charts (Daily / Weekly / Monthly), and streak KPIs.
+- **Activity Graph & Contribution Heatmap**: 52-week GitHub-style calendar heatmap (per repository or across **all tracked projects combined**) with weekday labels, clickable Gitea-style **day contribution feed** (branch/repo context, relative time, clickable SHA jumping to Graph), commit frequency charts (Daily / Weekly / Monthly), and streak KPIs.
 - **Branch, Remote & Tag Management**: Create, switch, merge, rebase, rename, and delete local & remote branches; add/edit/remove remotes (with one-click open in browser); create, push, and delete tags.
 - **Stash Manager**: Create stashes (including untracked files), inspect live stash diffs, apply, pop, branch from stash, or drop.
-- **File History & Git Blame**: Filterable file tree with full chronological file history (`--follow`) and annotated line-by-line Git Blame with commit age heat strips.
+- **Files Repository Browser, History & Blame**: GitHub/GitLab/Gitea-style repository browser enabled by default with **Local vs. Remote** snapshot toggle, breadcrumbs, rendered **README** preview, **About** sidebar (description, remote link, stats, languages, sync status), code viewer, and integrated **Git Blame** & **File History** (`--follow`).
 - **Repo Analytics**: Top contributors breakdown, language distribution bar, and file churn hotspots.
 - **Git Command Log & Mini Console**: Transparent live log of every Git command GitGud runs (with exit status, duration, and expandable output) plus an interactive `git` command prompt.
-- **Customizable & Hideable Workspace**: Toggle any module tab or dashboard widget on/off via **Customize View**, switch 1-click presets (**Minimal**, **Standard**, **Power-User**), collapse the sidebar (`Cmd/Ctrl+B`) or command drawer (`` Cmd/Ctrl+` ``), use the Command Palette (`Cmd/Ctrl+K`), and choose **Dark**, **Light**, or **System** theme.
+- **Customizable & Hideable Workspace**: Toggle any module tab or dashboard widget on/off via **Customize View**, switch 1-click presets (**Minimal**, **Standard**, **Power-User**), resize UI scale (`Cmd/Ctrl +`, `−`, `0`), collapse the sidebar (`Cmd/Ctrl+B`) or command drawer (`` Cmd/Ctrl+` ``), use the Command Palette (`Cmd/Ctrl+K`), and choose **Dark**, **Light**, or **System** theme.
 - **Live Sync**: Debounced filesystem watcher for instant status updates plus configurable background **Auto-Fetch** (default every 5 minutes, pausable).
 
 ---
@@ -44,10 +44,11 @@ GitGud uses your system `git` installation so your existing SSH keys, GPG commit
 - **Automatic SSH Agent Discovery**: On macOS and Linux, GitGud imports `SSH_AUTH_SOCK` and `PATH` from your login shell and auto-detects running sockets from **Bitwarden**, **1Password**, **Secretive**, **GNOME Keyring**, and **GPG Agent** (selectable under **Settings → SSH Agent**). On Windows, GitGud uses `C:\Windows\System32\OpenSSH\ssh.exe` when available so named-pipe agents (Bitwarden / 1Password / OpenSSH) work out of the box.
 - **SSH Host Keys**: New SSH host keys are accepted automatically on first connection (`StrictHostKeyChecking=accept-new`) while still blocking changed keys (configurable in **Settings**).
 
-### In-App Updates & Unsigned Build Notes
+### In-App Updates & Canary Channel
 
-Starting with **`v0.1.2`**, GitGud supports signed **in-app auto-updates** (**Settings → GitGud Updates → Install & Restart**) for **macOS**, **Windows**, and **Linux (AppImage)**:
+Starting with **`v0.1.2`**, GitGud supports signed **in-app auto-updates** (**Settings → GitGud Updates**) for **macOS**, **Windows**, and **Linux (AppImage)**:
 
+- **Stable & Canary Channels**: Toggle **Allow canary releases** in **Settings → GitGud Updates** to check bleeding-edge builds from the `canary` branch alongside **Stable**, and install or switch between either channel directly in-app.
 - **macOS Gatekeeper (first manual install only)**: After dragging `GitGud.app` into `/Applications`, run once in Terminal:
   ```bash
   xattr -cr /Applications/GitGud.app

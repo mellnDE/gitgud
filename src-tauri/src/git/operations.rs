@@ -20,8 +20,8 @@ use crate::models::{
     ActivityCommitBrief, ActivityData, AnalyticsData, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CommitFileStat, ContributorStat,
     CustomCommandResult, DiffResult, DiscoveredRepo, HotspotStat, IdentityProfile, LanguageStat,
-    RefBadge, RemoteInfo, RepoIdentity, RepoSummary, SshTestResult, StashEntry, TagInfo,
-    TrackedRepo, WorkingTreeStatus,
+    RefBadge, RemoteInfo, RepoBrowseOverview, RepoFileContent, RepoFileEntry, RepoIdentity,
+    RepoSummary, SshTestResult, StashEntry, TagInfo, TrackedRepo, WorkingTreeStatus,
 };
 
 pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
@@ -1898,6 +1898,29 @@ pub async fn get_file_blame(
     Ok(parse_blame_porcelain(&out.stdout))
 }
 
+fn extract_branch_from_decorations(decorations: &str) -> Option<String> {
+    if decorations.trim().is_empty() {
+        return None;
+    }
+    let mut fallback: Option<String> = None;
+    for raw in decorations.split(',') {
+        let token = raw.trim();
+        if token.is_empty() || token.starts_with("tag:") || token.ends_with("/HEAD") {
+            continue;
+        }
+        if let Some(rest) = token.strip_prefix("HEAD -> ") {
+            let b = rest.trim();
+            if !b.is_empty() {
+                return Some(b.to_string());
+            }
+        }
+        if fallback.is_none() && token != "HEAD" {
+            fallback = Some(token.to_string());
+        }
+    }
+    fallback
+}
+
 async fn collect_repo_activity_commits(
     runner: &GitRunner,
     repo: &TrackedRepo,
@@ -1906,6 +1929,20 @@ async fn collect_repo_activity_commits(
     if !root.exists() {
         return Vec::new();
     }
+    let default_branch = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            None,
+            &[0, 128],
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "HEAD");
+
     let out = runner
         .run_allow_codes(
             root,
@@ -1914,7 +1951,7 @@ async fn collect_repo_activity_commits(
                 "log",
                 "--all",
                 "--since=366 days ago",
-                "--format=%x1e%H%x1f%an%x1f%at%x1f%s",
+                "--format=%x1e%H%x1f%an%x1f%at%x1f%s%x1f%D",
             ],
             None,
             &[0, 128],
@@ -1937,6 +1974,10 @@ async fn collect_repo_activity_commits(
             continue;
         }
         let sha = parts[0].to_string();
+        let branch = parts
+            .get(4)
+            .and_then(|d| extract_branch_from_decorations(d))
+            .or_else(|| default_branch.clone());
         commits.push(ActivityCommitBrief {
             short_sha: sha.chars().take(7).collect(),
             sha,
@@ -1945,6 +1986,7 @@ async fn collect_repo_activity_commits(
             author: parts[1].to_string(),
             timestamp: parts[2].parse().unwrap_or(0),
             subject: parts[3].to_string(),
+            branch,
         });
     }
     commits
@@ -2849,4 +2891,1116 @@ pub async fn get_diagnostics(
     }
 
     lines.join("\n")
+}
+
+const README_CANDIDATES: &[&str] = &[
+    "README.md",
+    "readme.md",
+    "Readme.md",
+    "README.markdown",
+    "README.txt",
+    "README",
+];
+const MAX_README_BYTES: usize = 256 * 1024;
+const MAX_FILE_VIEW_BYTES: usize = 512 * 1024;
+
+pub fn sanitize_repo_subpath(subpath: &str) -> Result<String, AppError> {
+    let trimmed = subpath.trim().replace('\\', "/");
+    let stripped = trimmed.trim_matches('/');
+    if stripped.is_empty() {
+        return Ok(String::new());
+    }
+    let mut parts = Vec::new();
+    for seg in stripped.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.contains('\0') {
+            return Err(AppError::InvalidPath(format!(
+                "Invalid repository path segment in '{subpath}'"
+            )));
+        }
+        parts.push(seg);
+    }
+    Ok(parts.join("/"))
+}
+
+fn first_readme_paragraph(readme: &str) -> String {
+    let mut in_code_fence = false;
+    let mut para_lines: Vec<&str> = Vec::new();
+    for raw in readme.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
+        if line.is_empty() {
+            if !para_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        // Skip headings, badges, images, horizontal rules, and raw HTML blocks
+        if line.starts_with('#')
+            || line.starts_with("![")
+            || line.starts_with("[![")
+            || line.starts_with('<')
+            || line.starts_with("---")
+            || line.starts_with("***")
+        {
+            if !para_lines.is_empty() {
+                break;
+            }
+            continue;
+        }
+        para_lines.push(line);
+        if para_lines.len() >= 3 {
+            break;
+        }
+    }
+    let joined = para_lines.join(" ");
+    if joined.len() > 260 {
+        format!("{}…", joined.chars().take(257).collect::<String>())
+    } else {
+        joined
+    }
+}
+
+fn extract_description_from_package_json(raw: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let desc = val.get("description")?.as_str()?.trim();
+    (!desc.is_empty()).then(|| desc.to_string())
+}
+
+fn extract_description_from_cargo_toml(raw: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            in_package = t == "[package]";
+            continue;
+        }
+        if !in_package {
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("description") {
+            let rest = rest.trim_start();
+            if let Some(after_eq) = rest.strip_prefix('=') {
+                let val = after_eq.trim().trim_matches('"').trim_matches('\'').trim();
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_remote_browse_ref(
+    runner: &GitRunner,
+    root: &Path,
+    current_branch: &str,
+) -> Option<(String, String)> {
+    // 1. Upstream tracking branch
+    if let Ok(out) = runner
+        .run_allow_codes(
+            root,
+            None,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+            None,
+            &[0, 128],
+        )
+        .await
+    {
+        if out.exit_code == 0 {
+            let label = out.stdout.trim().to_string();
+            if !label.is_empty() {
+                return Some((format!("refs/remotes/{label}"), label));
+            }
+        }
+    }
+
+    // 2. origin/<current_branch>
+    if !current_branch.is_empty() && current_branch != "HEAD" {
+        let full = format!("refs/remotes/origin/{current_branch}");
+        if let Ok(out) = runner
+            .run_allow_codes(
+                root,
+                None,
+                &["show-ref", "--verify", "--quiet", &full],
+                None,
+                &[0, 1, 128],
+            )
+            .await
+        {
+            if out.exit_code == 0 {
+                return Some((full, format!("origin/{current_branch}")));
+            }
+        }
+    }
+
+    // 3. origin/HEAD symbolic ref
+    if let Ok(out) = runner
+        .run_allow_codes(
+            root,
+            None,
+            &[
+                "symbolic-ref",
+                "--quiet",
+                "--short",
+                "refs/remotes/origin/HEAD",
+            ],
+            None,
+            &[0, 1, 128],
+        )
+        .await
+    {
+        if out.exit_code == 0 {
+            let label = out.stdout.trim().to_string();
+            if !label.is_empty() {
+                return Some((format!("refs/remotes/{label}"), label));
+            }
+        }
+    }
+
+    // 4. First available remote-tracking branch
+    if let Ok(out) = runner
+        .run_allow_codes(
+            root,
+            None,
+            &[
+                "for-each-ref",
+                "--format=%(refname)\t%(refname:short)",
+                "refs/remotes",
+            ],
+            None,
+            &[0, 128],
+        )
+        .await
+    {
+        if out.exit_code == 0 {
+            for line in out.stdout.lines() {
+                let Some((full, short)) = line.split_once('\t') else {
+                    continue;
+                };
+                if full.ends_with("/HEAD") || short.ends_with("/HEAD") {
+                    continue;
+                }
+                if !full.is_empty() && !short.is_empty() {
+                    return Some((full.to_string(), short.to_string()));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn read_local_text_capped(path: &Path, max_bytes: usize) -> Option<(String, bool)> {
+    let bytes = fs::read(path).ok()?;
+    let check_len = bytes.len().min(8192);
+    if bytes[..check_len].contains(&0) {
+        return None;
+    }
+    let truncated = bytes.len() > max_bytes;
+    let slice = if truncated {
+        &bytes[..max_bytes]
+    } else {
+        &bytes[..]
+    };
+    Some((String::from_utf8_lossy(slice).into_owned(), truncated))
+}
+
+async fn read_git_object_text_capped(
+    runner: &GitRunner,
+    root: &Path,
+    spec: &str,
+    max_bytes: usize,
+) -> Option<(String, bool, u64)> {
+    let out = runner
+        .run_allow_codes(root, None, &["show", spec], None, &[0, 128])
+        .await
+        .ok()?;
+    if out.exit_code != 0 {
+        return None;
+    }
+    let raw = out.stdout;
+    let size = raw.len() as u64;
+    if raw.as_bytes()[..raw.len().min(8192)].contains(&0) {
+        return None;
+    }
+    if raw.len() > max_bytes {
+        let mut end = max_bytes;
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
+        }
+        Some((raw[..end].to_string(), true, size))
+    } else {
+        Some((raw, false, size))
+    }
+}
+
+async fn collect_entry_last_commits(
+    runner: &GitRunner,
+    root: &Path,
+    git_ref: &str,
+    subpath: &str,
+) -> HashMap<String, (String, String, i64)> {
+    let mut map: HashMap<String, (String, String, i64)> = HashMap::new();
+    let mut args: Vec<String> = vec![
+        "log".to_string(),
+        git_ref.to_string(),
+        "-n".to_string(),
+        "200".to_string(),
+        "--format=%x1e%H%x1f%at%x1f%s".to_string(),
+        "--name-only".to_string(),
+    ];
+    if !subpath.is_empty() {
+        args.push("--".to_string());
+        args.push(subpath.to_string());
+    }
+    let arg_refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let Ok(out) = runner
+        .run_allow_codes(root, None, &arg_refs, None, &[0, 128])
+        .await
+    else {
+        return map;
+    };
+    if out.exit_code != 0 {
+        return map;
+    }
+
+    let prefix = if subpath.is_empty() {
+        String::new()
+    } else {
+        format!("{subpath}/")
+    };
+
+    for rec in out.stdout.split('\x1e') {
+        let trimmed = rec.trim_matches(|c| c == '\n' || c == '\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut lines = trimmed.lines();
+        let Some(header) = lines.next() else {
+            continue;
+        };
+        let parts: Vec<&str> = header.split('\x1f').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let sha: String = parts[0].chars().take(7).collect();
+        let ts: i64 = parts[1].parse().unwrap_or(0);
+        let subject = parts[2].to_string();
+
+        for file_line in lines {
+            let f = file_line.trim().replace('\\', "/");
+            if f.is_empty() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                f.as_str()
+            } else if let Some(stripped) = f.strip_prefix(&prefix) {
+                stripped
+            } else {
+                continue;
+            };
+            let entry_name = rel.split('/').next().unwrap_or("");
+            if !entry_name.is_empty() {
+                map.entry(entry_name.to_string())
+                    .or_insert_with(|| (sha.clone(), subject.clone(), ts));
+            }
+        }
+    }
+    map
+}
+
+async fn collect_ref_languages_and_count(
+    runner: &GitRunner,
+    root: &Path,
+    git_ref: &str,
+) -> (usize, Vec<LanguageStat>) {
+    let Ok(out) = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["ls-tree", "-r", "-l", git_ref],
+            None,
+            &[0, 128],
+        )
+        .await
+    else {
+        return (0, Vec::new());
+    };
+    if out.exit_code != 0 {
+        return (0, Vec::new());
+    }
+
+    let mut file_count = 0usize;
+    let mut lang_map: HashMap<String, (String, usize, u64)> = HashMap::new();
+    let mut total_bytes = 0u64;
+
+    for line in out.stdout.lines() {
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        let meta_parts: Vec<&str> = meta.split_whitespace().collect();
+        if meta_parts.len() < 4 || meta_parts[1] != "blob" {
+            continue;
+        }
+        let size = meta_parts[3].parse::<u64>().unwrap_or(0);
+        file_count += 1;
+        let (lang, color) = detect_language(path).unwrap_or(("Other", "#94a3b8"));
+        let entry = lang_map
+            .entry(lang.to_string())
+            .or_insert_with(|| (color.to_string(), 0, 0));
+        entry.1 += 1;
+        entry.2 += size;
+        total_bytes += size;
+    }
+
+    let denom = total_bytes.max(1) as f64;
+    let mut languages: Vec<LanguageStat> = lang_map
+        .into_iter()
+        .map(|(language, (color, files, bytes))| LanguageStat {
+            language,
+            color,
+            files,
+            bytes,
+            percentage: ((bytes as f64 / denom) * 1000.0).round() / 10.0,
+        })
+        .collect();
+    languages.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    languages.truncate(8);
+    (file_count, languages)
+}
+
+async fn read_repo_meta(
+    runner: &GitRunner,
+    root: &Path,
+    source: &str,
+    git_ref: Option<&str>,
+    rel: &str,
+) -> Option<String> {
+    if source == "remote" {
+        let r = git_ref?;
+        read_git_object_text_capped(runner, root, &format!("{r}:{rel}"), 32 * 1024)
+            .await
+            .map(|(t, _, _)| t)
+    } else {
+        read_local_text_capped(&root.join(rel), 32 * 1024).map(|(t, _)| t)
+    }
+}
+
+async fn resolve_repo_description(
+    runner: &GitRunner,
+    root: &Path,
+    source: &str,
+    git_ref: Option<&str>,
+    root_readme: Option<&str>,
+) -> String {
+    let git_desc_path = root.join(".git").join("description");
+    if let Ok(raw) = fs::read_to_string(git_desc_path) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !trimmed.starts_with("Unnamed repository;") {
+            return trimmed.to_string();
+        }
+    }
+
+    if let Some(pkg) = read_repo_meta(runner, root, source, git_ref, "package.json").await {
+        if let Some(desc) = extract_description_from_package_json(&pkg) {
+            return desc;
+        }
+    }
+    if let Some(cargo) = read_repo_meta(runner, root, source, git_ref, "Cargo.toml").await {
+        if let Some(desc) = extract_description_from_cargo_toml(&cargo) {
+            return desc;
+        }
+    }
+    if let Some(readme) = root_readme {
+        let para = first_readme_paragraph(readme);
+        if !para.is_empty() {
+            return para;
+        }
+    }
+    String::new()
+}
+
+pub async fn browse_repo_files(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    source: &str,
+    subpath: &str,
+) -> Result<RepoBrowseOverview, AppError> {
+    let root = Path::new(&repo.path);
+    if !root.exists() {
+        return Err(AppError::RepoNotFound(repo.path.clone()));
+    }
+    let clean_subpath = sanitize_repo_subpath(subpath)?;
+    let source_mode = if source.eq_ignore_ascii_case("remote") {
+        "remote"
+    } else {
+        "local"
+    };
+
+    let current_branch = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            None,
+            &[0, 128],
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string());
+
+    let remote_ref_info = resolve_remote_browse_ref(runner, root, &current_branch).await;
+    let remote_ref_available = remote_ref_info.is_some();
+    let remote_branch_label = remote_ref_info.as_ref().map(|(_, label)| label.clone());
+
+    let remotes = list_remotes(runner, repo).await.unwrap_or_default();
+    let web_url = remotes
+        .iter()
+        .find(|r| r.name == "origin")
+        .or_else(|| remotes.first())
+        .and_then(|r| r.web_url.clone());
+
+    let branch_count = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["for-each-ref", "--format=%(refname)", "refs/heads"],
+            None,
+            &[0, 128],
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+
+    let tag_count = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["for-each-ref", "--format=%(refname)", "refs/tags"],
+            None,
+            &[0, 128],
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.lines().filter(|l| !l.trim().is_empty()).count())
+        .unwrap_or(0);
+
+    let (ahead, behind) = if let Some((ref full_remote, _)) = remote_ref_info {
+        let range = format!("HEAD...{full_remote}");
+        runner
+            .run_allow_codes(
+                root,
+                None,
+                &["rev-list", "--left-right", "--count", &range],
+                None,
+                &[0, 128],
+            )
+            .await
+            .ok()
+            .filter(|o| o.exit_code == 0)
+            .map(|o| {
+                let mut parts = o.stdout.split_whitespace();
+                let a = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                let b = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                (a, b)
+            })
+            .unwrap_or((0, 0))
+    } else {
+        (0, 0)
+    };
+
+    if source_mode == "remote" && !remote_ref_available {
+        let (file_count, languages) = collect_ref_languages_and_count(runner, root, "HEAD").await;
+        let description = resolve_repo_description(runner, root, "local", None, None).await;
+        return Ok(RepoBrowseOverview {
+            source: "remote".to_string(),
+            resolved_ref: String::new(),
+            remote_ref_available: false,
+            remote_branch_label: None,
+            current_path: clean_subpath,
+            entries: Vec::new(),
+            readme_path: None,
+            readme_content: None,
+            description,
+            web_url,
+            branch_count,
+            tag_count,
+            file_count,
+            languages,
+            ahead,
+            behind,
+        });
+    }
+
+    let mut entries: Vec<RepoFileEntry> = Vec::new();
+    let mut readme_path: Option<String> = None;
+    let mut readme_content: Option<String> = None;
+    let resolved_ref: String;
+    let git_ref_for_meta: String;
+
+    if source_mode == "remote" {
+        let (full_remote, label) = remote_ref_info.unwrap();
+        resolved_ref = label;
+        git_ref_for_meta = full_remote.clone();
+
+        let tree_spec = if clean_subpath.is_empty() {
+            full_remote.clone()
+        } else {
+            format!("{full_remote}:{clean_subpath}")
+        };
+
+        let out = runner
+            .run_allow_codes(root, None, &["ls-tree", "-l", &tree_spec], None, &[0, 128])
+            .await?;
+        let last_commits =
+            collect_entry_last_commits(runner, root, &full_remote, &clean_subpath).await;
+
+        if out.exit_code == 0 {
+            for line in out.stdout.lines() {
+                let Some((meta, name)) = line.split_once('\t') else {
+                    continue;
+                };
+                let parts: Vec<&str> = meta.split_whitespace().collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let is_dir = parts[1] == "tree";
+                let size = if is_dir {
+                    0
+                } else {
+                    parts[3].parse::<u64>().unwrap_or(0)
+                };
+                let rel_path = if clean_subpath.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{clean_subpath}/{name}")
+                };
+                let lc = last_commits.get(name);
+                entries.push(RepoFileEntry {
+                    name: name.to_string(),
+                    path: rel_path,
+                    is_dir,
+                    size,
+                    last_commit_sha: lc.map(|x| x.0.clone()),
+                    last_commit_subject: lc.map(|x| x.1.clone()),
+                    last_commit_time: lc.map(|x| x.2),
+                    status: None,
+                });
+            }
+        }
+
+        for cand in README_CANDIDATES {
+            if let Some(found) = entries
+                .iter()
+                .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(cand))
+            {
+                let spec = format!("{full_remote}:{}", found.path);
+                if let Some((text, _, _)) =
+                    read_git_object_text_capped(runner, root, &spec, MAX_README_BYTES).await
+                {
+                    readme_path = Some(found.path.clone());
+                    readme_content = Some(text);
+                }
+                break;
+            }
+        }
+    } else {
+        resolved_ref = current_branch.clone();
+        git_ref_for_meta = "HEAD".to_string();
+
+        let target_dir = if clean_subpath.is_empty() {
+            root.to_path_buf()
+        } else {
+            ensure_safe_relative_path(root, &clean_subpath)?
+        };
+        if !target_dir.exists() || !target_dir.is_dir() {
+            return Err(AppError::InvalidPath(format!(
+                "Directory not found: {clean_subpath}"
+            )));
+        }
+
+        // Collect working-tree status overlay
+        let mut status_map: HashMap<String, String> = HashMap::new();
+        if let Ok(st_out) = runner
+            .run_allow_codes(
+                root,
+                None,
+                &["status", "--porcelain=v1", "-uall"],
+                None,
+                &[0, 128],
+            )
+            .await
+        {
+            if st_out.exit_code == 0 {
+                let prefix = if clean_subpath.is_empty() {
+                    String::new()
+                } else {
+                    format!("{clean_subpath}/")
+                };
+                for line in st_out.stdout.lines() {
+                    if line.len() < 4 {
+                        continue;
+                    }
+                    let code = line[..2].trim().to_string();
+                    let raw_path = line[3..].trim();
+                    let file_path = raw_path
+                        .split(" -> ")
+                        .last()
+                        .unwrap_or(raw_path)
+                        .trim_matches('"')
+                        .replace('\\', "/");
+                    let rel = if prefix.is_empty() {
+                        file_path.as_str()
+                    } else if let Some(s) = file_path.strip_prefix(&prefix) {
+                        s
+                    } else {
+                        continue;
+                    };
+                    let seg = rel.split('/').next().unwrap_or("");
+                    if !seg.is_empty() {
+                        let badge = if code == "??" {
+                            "?".to_string()
+                        } else if code.contains('U') {
+                            "U".to_string()
+                        } else if code.contains('A') {
+                            "A".to_string()
+                        } else if code.contains('D') {
+                            "D".to_string()
+                        } else {
+                            "M".to_string()
+                        };
+                        status_map.entry(seg.to_string()).or_insert(badge);
+                    }
+                }
+            }
+        }
+
+        let last_commits = collect_entry_last_commits(runner, root, "HEAD", &clean_subpath).await;
+
+        let rd = fs::read_dir(&target_dir)?;
+        for item in rd.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            if name == ".git" {
+                continue;
+            }
+            let Ok(meta) = item.metadata() else {
+                continue;
+            };
+            let is_dir = meta.is_dir();
+            let size = if is_dir { 0 } else { meta.len() };
+            let rel_path = if clean_subpath.is_empty() {
+                name.clone()
+            } else {
+                format!("{clean_subpath}/{name}")
+            };
+            let lc = last_commits.get(&name);
+            let status = status_map.get(&name).cloned();
+            entries.push(RepoFileEntry {
+                name,
+                path: rel_path,
+                is_dir,
+                size,
+                last_commit_sha: lc.map(|x| x.0.clone()),
+                last_commit_subject: lc.map(|x| x.1.clone()),
+                last_commit_time: lc.map(|x| x.2),
+                status,
+            });
+        }
+
+        for cand in README_CANDIDATES {
+            if let Some(found) = entries
+                .iter()
+                .find(|e| !e.is_dir && e.name.eq_ignore_ascii_case(cand))
+            {
+                if let Some((text, _)) =
+                    read_local_text_capped(&root.join(&found.path), MAX_README_BYTES)
+                {
+                    readme_path = Some(found.path.clone());
+                    readme_content = Some(text);
+                }
+                break;
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    let (file_count, languages) =
+        collect_ref_languages_and_count(runner, root, &git_ref_for_meta).await;
+
+    let root_readme_for_desc = if clean_subpath.is_empty() {
+        readme_content.clone()
+    } else if source_mode == "remote" {
+        let mut found_text = None;
+        for cand in README_CANDIDATES {
+            if let Some((text, _, _)) = read_git_object_text_capped(
+                runner,
+                root,
+                &format!("{git_ref_for_meta}:{cand}"),
+                32 * 1024,
+            )
+            .await
+            {
+                found_text = Some(text);
+                break;
+            }
+        }
+        found_text
+    } else {
+        README_CANDIDATES
+            .iter()
+            .find_map(|c| read_local_text_capped(&root.join(c), 32 * 1024).map(|(t, _)| t))
+    };
+
+    let description = resolve_repo_description(
+        runner,
+        root,
+        source_mode,
+        (source_mode == "remote").then_some(git_ref_for_meta.as_str()),
+        root_readme_for_desc.as_deref(),
+    )
+    .await;
+
+    Ok(RepoBrowseOverview {
+        source: source_mode.to_string(),
+        resolved_ref,
+        remote_ref_available,
+        remote_branch_label,
+        current_path: clean_subpath,
+        entries,
+        readme_path,
+        readme_content,
+        description,
+        web_url,
+        branch_count,
+        tag_count,
+        file_count,
+        languages,
+        ahead,
+        behind,
+    })
+}
+
+pub async fn read_repo_file(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    source: &str,
+    file_path: &str,
+) -> Result<RepoFileContent, AppError> {
+    let root = Path::new(&repo.path);
+    if !root.exists() {
+        return Err(AppError::RepoNotFound(repo.path.clone()));
+    }
+    let clean_path = sanitize_repo_subpath(file_path)?;
+    if clean_path.is_empty() {
+        return Err(AppError::InvalidPath(
+            "File path cannot be empty".to_string(),
+        ));
+    }
+    let source_mode = if source.eq_ignore_ascii_case("remote") {
+        "remote"
+    } else {
+        "local"
+    };
+    let (language, _) = detect_language(&clean_path).unwrap_or(("Text", "#94a3b8"));
+
+    if source_mode == "remote" {
+        let current_branch = runner
+            .run_allow_codes(
+                root,
+                None,
+                &["rev-parse", "--abbrev-ref", "HEAD"],
+                None,
+                &[0, 128],
+            )
+            .await
+            .ok()
+            .filter(|o| o.exit_code == 0)
+            .map(|o| o.stdout.trim().to_string())
+            .unwrap_or_else(|| "HEAD".to_string());
+        let Some((full_remote, label)) =
+            resolve_remote_browse_ref(runner, root, &current_branch).await
+        else {
+            return Err(AppError::Git(
+                "No fetched remote tracking branch is available yet. Click Fetch first."
+                    .to_string(),
+            ));
+        };
+        let spec = format!("{full_remote}:{clean_path}");
+        let out = runner
+            .run_allow_codes(root, None, &["show", &spec], None, &[0, 128])
+            .await?;
+        if out.exit_code != 0 {
+            return Err(AppError::InvalidPath(format!(
+                "File not found on {label}: {clean_path}"
+            )));
+        }
+        let raw = out.stdout;
+        let size = raw.len() as u64;
+        if raw.as_bytes()[..raw.len().min(8192)].contains(&0) {
+            return Ok(RepoFileContent {
+                path: clean_path,
+                source: "remote".to_string(),
+                resolved_ref: label,
+                is_binary: true,
+                truncated: false,
+                size,
+                line_count: 0,
+                language: language.to_string(),
+                content: String::new(),
+            });
+        }
+        let truncated = raw.len() > MAX_FILE_VIEW_BYTES;
+        let content = if truncated {
+            let mut end = MAX_FILE_VIEW_BYTES;
+            while end > 0 && !raw.is_char_boundary(end) {
+                end -= 1;
+            }
+            raw[..end].to_string()
+        } else {
+            raw
+        };
+        let line_count = content.lines().count();
+        return Ok(RepoFileContent {
+            path: clean_path,
+            source: "remote".to_string(),
+            resolved_ref: label,
+            is_binary: false,
+            truncated,
+            size,
+            line_count,
+            language: language.to_string(),
+            content,
+        });
+    }
+
+    let abs = ensure_safe_relative_path(root, &clean_path)?;
+    if !abs.exists() || !abs.is_file() {
+        return Err(AppError::InvalidPath(format!(
+            "File not found: {clean_path}"
+        )));
+    }
+    let bytes = fs::read(&abs)?;
+    let size = bytes.len() as u64;
+    let resolved_ref = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["rev-parse", "--abbrev-ref", "HEAD"],
+            None,
+            &[0, 128],
+        )
+        .await
+        .ok()
+        .filter(|o| o.exit_code == 0)
+        .map(|o| o.stdout.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "HEAD".to_string());
+
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return Ok(RepoFileContent {
+            path: clean_path,
+            source: "local".to_string(),
+            resolved_ref,
+            is_binary: true,
+            truncated: false,
+            size,
+            line_count: 0,
+            language: language.to_string(),
+            content: String::new(),
+        });
+    }
+    let truncated = bytes.len() > MAX_FILE_VIEW_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_FILE_VIEW_BYTES]
+    } else {
+        &bytes[..]
+    };
+    let content = String::from_utf8_lossy(slice).into_owned();
+    let line_count = content.lines().count();
+    Ok(RepoFileContent {
+        path: clean_path,
+        source: "local".to_string(),
+        resolved_ref,
+        is_binary: false,
+        truncated,
+        size,
+        line_count,
+        language: language.to_string(),
+        content,
+    })
+}
+
+#[cfg(test)]
+mod browser_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_sanitize_repo_subpath() {
+        assert_eq!(sanitize_repo_subpath("").unwrap(), "");
+        assert_eq!(sanitize_repo_subpath("/src/lib/").unwrap(), "src/lib");
+        assert_eq!(sanitize_repo_subpath("src\\views").unwrap(), "src/views");
+        assert!(sanitize_repo_subpath("../secret").is_err());
+        assert!(sanitize_repo_subpath("src/../../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn test_extract_branch_from_decorations() {
+        assert_eq!(
+            extract_branch_from_decorations("HEAD -> main, origin/main, tag: v0.1.0"),
+            Some("main".to_string())
+        );
+        assert_eq!(
+            extract_branch_from_decorations("origin/canary"),
+            Some("origin/canary".to_string())
+        );
+        assert_eq!(extract_branch_from_decorations("tag: v1.0.0"), None);
+    }
+
+    #[test]
+    fn test_description_extractors() {
+        assert_eq!(
+            extract_description_from_package_json(r#"{"name":"app","description":"Demo app"}"#),
+            Some("Demo app".to_string())
+        );
+        assert_eq!(
+            extract_description_from_cargo_toml(
+                "[package]\nname = \"demo\"\ndescription = \"Rust tool\"\n"
+            ),
+            Some("Rust tool".to_string())
+        );
+        assert_eq!(
+            first_readme_paragraph(
+                "# Title\n\n![badge](https://example.com)\n\nA clean desktop Git client.\n"
+            ),
+            "A clean desktop Git client."
+        );
+    }
+
+    #[tokio::test]
+    async fn test_browse_local_and_remote_files() {
+        let tmp = TempDir::new().unwrap();
+        let bare = tmp.path().join("remote.git");
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(work.join("src")).unwrap();
+
+        let runner = GitRunner::with_options("git".to_string(), None, true, String::new());
+        runner
+            .run(tmp.path(), None, &["init", "--bare", "remote.git"], None)
+            .await
+            .unwrap();
+        runner
+            .run(&work, None, &["init", "-b", "main"], None)
+            .await
+            .unwrap();
+        runner
+            .run(&work, None, &["config", "user.name", "Test User"], None)
+            .await
+            .unwrap();
+        runner
+            .run(
+                &work,
+                None,
+                &["config", "user.email", "test@example.com"],
+                None,
+            )
+            .await
+            .unwrap();
+
+        fs::write(work.join("README.md"), "# Demo\n\nRemote version.\n").unwrap();
+        fs::write(work.join("src/main.rs"), "fn main() {}\n").unwrap();
+        runner.run(&work, None, &["add", "."], None).await.unwrap();
+        runner
+            .run(&work, None, &["commit", "-m", "initial commit"], None)
+            .await
+            .unwrap();
+        runner
+            .run(
+                &work,
+                None,
+                &["remote", "add", "origin", bare.to_str().unwrap()],
+                None,
+            )
+            .await
+            .unwrap();
+        runner
+            .run(&work, None, &["push", "-u", "origin", "main"], None)
+            .await
+            .unwrap();
+
+        // Modify locally only so local and remote views differ
+        fs::write(work.join("README.md"), "# Demo\n\nLocal draft.\n").unwrap();
+        fs::write(work.join("notes.txt"), "untracked").unwrap();
+
+        let repo = TrackedRepo {
+            id: "test-repo".to_string(),
+            name: "demo".to_string(),
+            path: work.to_string_lossy().into_owned(),
+            pinned: false,
+            color: "#3b82f6".to_string(),
+            added_at: 0,
+        };
+
+        let local = browse_repo_files(&runner, &repo, "local", "")
+            .await
+            .unwrap();
+        assert_eq!(local.source, "local");
+        assert!(local.remote_ref_available);
+        assert!(local.entries.iter().any(|e| e.name == "notes.txt"));
+        assert!(local
+            .readme_content
+            .as_deref()
+            .unwrap()
+            .contains("Local draft."));
+
+        let remote = browse_repo_files(&runner, &repo, "remote", "")
+            .await
+            .unwrap();
+        assert_eq!(remote.source, "remote");
+        assert_eq!(remote.resolved_ref, "origin/main");
+        assert!(!remote.entries.iter().any(|e| e.name == "notes.txt"));
+        assert!(remote
+            .readme_content
+            .as_deref()
+            .unwrap()
+            .contains("Remote version."));
+
+        let sub = browse_repo_files(&runner, &repo, "remote", "src")
+            .await
+            .unwrap();
+        assert_eq!(sub.entries.len(), 1);
+        assert_eq!(sub.entries[0].name, "main.rs");
+
+        let file = read_repo_file(&runner, &repo, "remote", "src/main.rs")
+            .await
+            .unwrap();
+        assert_eq!(file.language, "Rust");
+        assert!(file.content.contains("fn main()"));
+    }
 }

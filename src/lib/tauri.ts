@@ -17,6 +17,8 @@ import type {
   DiffResult,
   DiscoveredRepo,
   RemoteInfo,
+  RepoBrowseOverview,
+  RepoFileContent,
   RepoIdentity,
   RepoSummary,
   SshEnvironmentInfo,
@@ -24,7 +26,7 @@ import type {
   StashEntry,
   TagInfo,
   TrackedRepo,
-  UpdateInfo,
+  UpdateCheckResult,
   WorkingTreeStatus,
 } from '../types/git';
 
@@ -229,5 +231,21 @@ export const api = {
   detectGitVersion: () => call<string>('detect_git_version'),
   openInEditor: (path: string) => call<void>('open_in_editor', { path }),
   openInTerminal: (path: string) => call<void>('open_in_terminal', { path }),
-  checkForUpdates: () => call<UpdateInfo>('check_for_updates'),
+  browseRepoFiles: (repoId: string, source: 'local' | 'remote', subpath = '') =>
+    call<RepoBrowseOverview>('browse_repo_files', { repoId, source, subpath }),
+  readRepoFile: (repoId: string, source: 'local' | 'remote', filePath: string) =>
+    call<RepoFileContent>('read_repo_file', { repoId, source, filePath }),
+  setUiZoom: (scale: number) => {
+    if (isTauri()) {
+      return call<void>('set_ui_zoom', { scale });
+    }
+    if (typeof document !== 'undefined') {
+      document.documentElement.style.zoom = String(scale);
+    }
+    return Promise.resolve();
+  },
+  checkForUpdates: (includeCanary = false) =>
+    call<UpdateCheckResult>('check_for_updates', { includeCanary }),
+  installChannelUpdate: (channel: 'stable' | 'canary') =>
+    call<void>('install_channel_update', { channel }),
 };

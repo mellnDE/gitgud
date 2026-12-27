@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use chrono::Utc;
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Manager, State};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
@@ -13,8 +13,8 @@ use crate::git::ssh_env;
 use crate::models::{
     ActivityData, AnalyticsData, AppConfig, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CustomCommandResult, DiffResult, DiscoveredRepo,
-    RemoteInfo, RepoIdentity, RepoSummary, SshEnvironmentInfo, SshTestResult, StashEntry, TagInfo,
-    TrackedRepo, UpdateInfo, WorkingTreeStatus,
+    RemoteInfo, RepoBrowseOverview, RepoFileContent, RepoIdentity, RepoSummary, SshEnvironmentInfo,
+    SshTestResult, StashEntry, TagInfo, TrackedRepo, UpdateCheckResult, WorkingTreeStatus,
 };
 use crate::store::ConfigStore;
 use crate::updater;
@@ -1028,6 +1028,48 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<String, AppEr
 }
 
 #[tauri::command]
-pub async fn check_for_updates() -> Result<UpdateInfo, AppError> {
-    updater::check_for_updates().await
+pub async fn browse_repo_files(
+    state: State<'_, AppState>,
+    repo_id: String,
+    source: String,
+    subpath: Option<String>,
+) -> Result<RepoBrowseOverview, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let runner = state.runner().await;
+    operations::browse_repo_files(&runner, &repo, &source, subpath.as_deref().unwrap_or("")).await
+}
+
+#[tauri::command]
+pub async fn read_repo_file(
+    state: State<'_, AppState>,
+    repo_id: String,
+    source: String,
+    file_path: String,
+) -> Result<RepoFileContent, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let runner = state.runner().await;
+    operations::read_repo_file(&runner, &repo, &source, &file_path).await
+}
+
+#[tauri::command]
+pub async fn set_ui_zoom(app: AppHandle, scale: f64) -> Result<(), AppError> {
+    let clamped = scale.clamp(0.75, 1.50);
+    if let Some(win) = app.get_webview_window("main") {
+        win.set_zoom(clamped)
+            .map_err(|e| AppError::InvalidInput(format!("Failed to set UI zoom: {e}")))?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn check_for_updates(
+    app: AppHandle,
+    include_canary: Option<bool>,
+) -> Result<UpdateCheckResult, AppError> {
+    updater::check_channel_updates(&app, include_canary.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn install_channel_update(app: AppHandle, channel: String) -> Result<(), AppError> {
+    updater::install_channel_update(&app, &channel).await
 }

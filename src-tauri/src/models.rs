@@ -234,6 +234,8 @@ pub struct ActivityCommitBrief {
     pub author: String,
     pub subject: String,
     pub timestamp: i64,
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -337,7 +339,7 @@ impl Default for ModuleVisibility {
             activity: true,
             branches: true,
             stashes: true,
-            files: false,
+            files: true,
             analytics: false,
             command_log: true,
             dashboard_heatmap: true,
@@ -354,6 +356,10 @@ fn default_true() -> bool {
 
 fn default_repo_sort() -> String {
     "custom".to_string()
+}
+
+fn default_ui_zoom() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -380,6 +386,10 @@ pub struct AppSettings {
     pub preferred_editor: String,
     pub git_binary_path: String,
     pub check_updates: bool,
+    #[serde(default)]
+    pub allow_canary_updates: bool,
+    #[serde(default = "default_ui_zoom")]
+    pub ui_zoom: f64,
     #[serde(default = "default_true")]
     pub ssh_accept_new_hosts: bool,
     #[serde(default)]
@@ -402,6 +412,8 @@ impl Default for AppSettings {
             preferred_editor: "code".to_string(),
             git_binary_path: "git".to_string(),
             check_updates: true,
+            allow_canary_updates: false,
+            ui_zoom: default_ui_zoom(),
             ssh_accept_new_hosts: true,
             ssh_agent_socket: String::new(),
             identity_profiles: Vec::new(),
@@ -428,12 +440,81 @@ pub struct DiscoveredRepo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UpdateInfo {
+pub struct ChannelUpdateInfo {
+    pub channel: String,
     pub current_version: String,
     pub latest_version: String,
     pub has_update: bool,
+    pub can_switch: bool,
     pub release_url: String,
     pub release_notes: String,
+    pub can_install_in_app: bool,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheckResult {
+    pub current_version: String,
+    pub current_channel: String,
+    pub stable: ChannelUpdateInfo,
+    pub canary: Option<ChannelUpdateInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateProgressEvent {
+    pub channel: String,
+    pub phase: String,
+    pub percent: Option<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoFileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub last_commit_sha: Option<String>,
+    pub last_commit_subject: Option<String>,
+    pub last_commit_time: Option<i64>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoBrowseOverview {
+    pub source: String,
+    pub resolved_ref: String,
+    pub remote_ref_available: bool,
+    pub remote_branch_label: Option<String>,
+    pub current_path: String,
+    pub entries: Vec<RepoFileEntry>,
+    pub readme_path: Option<String>,
+    pub readme_content: Option<String>,
+    pub description: String,
+    pub web_url: Option<String>,
+    pub branch_count: usize,
+    pub tag_count: usize,
+    pub file_count: usize,
+    pub languages: Vec<LanguageStat>,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoFileContent {
+    pub path: String,
+    pub source: String,
+    pub resolved_ref: String,
+    pub is_binary: bool,
+    pub truncated: bool,
+    pub size: u64,
+    pub line_count: usize,
+    pub language: String,
+    pub content: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

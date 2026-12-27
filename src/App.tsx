@@ -16,7 +16,7 @@ import { ChangesView } from './components/views/ChangesView';
 import { CommandLogDrawer } from './components/views/CommandLogDrawer';
 import { CommitGraphView } from './components/views/CommitGraphView';
 import { DashboardView } from './components/views/DashboardView';
-import { FileHistoryBlameView } from './components/views/FileHistoryBlameView';
+import { RepoFilesView } from './components/views/RepoFilesView';
 import { StashesView } from './components/views/StashesView';
 import { useAppStore } from './store/useAppStore';
 
@@ -32,6 +32,8 @@ export function App() {
     commandPaletteOpen,
     setCommandPaletteOpen,
     settings,
+    setUiZoom,
+    adjustUiZoom,
   } = useAppStore();
 
   useEffect(() => {
@@ -41,17 +43,28 @@ export function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && e.key.toLowerCase() === 'k') {
+      if (!mod || e.altKey) return;
+      const key = e.key.toLowerCase();
+      if (key === 'k') {
         e.preventDefault();
         setCommandPaletteOpen(!commandPaletteOpen);
-      } else if (mod && e.key.toLowerCase() === 'b') {
+      } else if (key === 'b') {
         e.preventDefault();
         setSidebarCollapsed(!sidebarCollapsed);
-      } else if (mod && e.key === '`') {
+      } else if (e.key === '`') {
         e.preventDefault();
         if (settings.visibility.commandLog) {
           setConsoleOpen(!consoleOpen);
         }
+      } else if (e.key === '+' || e.key === '=' || e.code === 'NumpadAdd') {
+        e.preventDefault();
+        adjustUiZoom(0.1);
+      } else if (e.key === '-' || e.key === '_' || e.code === 'NumpadSubtract') {
+        e.preventDefault();
+        adjustUiZoom(-0.1);
+      } else if (e.key === '0' || e.code === 'Numpad0') {
+        e.preventDefault();
+        setUiZoom(1.0);
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -64,6 +77,8 @@ export function App() {
     setCommandPaletteOpen,
     setSidebarCollapsed,
     setConsoleOpen,
+    setUiZoom,
+    adjustUiZoom,
   ]);
 
   const renderRepoView = () => {
@@ -77,7 +92,7 @@ export function App() {
       case 'stashes':
         return <StashesView />;
       case 'files':
-        return <FileHistoryBlameView />;
+        return <RepoFilesView />;
       case 'analytics':
         return <AnalyticsView />;
       case 'changes':

@@ -1,0 +1,296 @@
+name: Canary Release
+
+on:
+  push:
+    branches:
+      - canary
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: canary-release
+  cancel-in-progress: false
+
+jobs:
+  prepare-canary:
+    name: Prepare Canary Prerelease
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.prep.outputs.release_id }}
+      tag: ${{ steps.prep.outputs.tag }}
+      version: ${{ steps.prep.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute canary version and create draft prerelease
+        id: prep
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          BASE_VERSION="$(jq -r '.version' src-tauri/tauri.conf.json | cut -d- -f1)"
+          IFS='.' read -r MAJOR MINOR PATCH <<< "${BASE_VERSION}"
+          NEXT_PATCH=$((PATCH + 1))
+          CANARY_VERSION="${MAJOR}.${MINOR}.${NEXT_PATCH}-canary.${GITHUB_RUN_NUMBER}"
+          TAG="v${CANARY_VERSION}"
+
+          echo "version=${CANARY_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          cat <<EOF > /tmp/canary-notes.md
+          ### Canary Build \`${TAG}\`
+
+          Experimental bleeding-edge build from the \`canary\` branch (\`${GITHUB_SHA:0:7}\`).
+          Enable **Settings → GitGud Updates → Allow canary releases** in GitGud to install or switch between **Stable** and **Canary** in-app.
+
+          | Platform | Architecture | Installer |
+          | --- | --- | --- |
+          | **macOS** | Apple Silicon (\`aarch64\`) | \`GitGud_*_aarch64.dmg\` |
+          | **macOS** | Intel (\`x86_64\`) | \`GitGud_*_x64.dmg\` |
+          | **Windows** | 64-bit (\`x64\`) | \`GitGud_*_x64-setup.exe\` / \`GitGud_*_x64_en-US.msi\` |
+          | **Linux** | 64-bit (\`x64\`) | \`.AppImage\` / \`.deb\` / \`.rpm\` |
+          EOF
+
+          RELEASE_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+            -f tag_name="${TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            -f name="GitGud ${TAG} (Canary)" \
+            -f body="$(cat /tmp/canary-notes.md)" \
+            -F draft=true \
+            -F prerelease=true \
+            --jq '.id')"
+
+          if [ -z "${RELEASE_ID}" ]; then
+            echo "Failed to create canary draft release" >&2
+            exit 1
+          fi
+          echo "Created canary draft release ${RELEASE_ID} for ${TAG}"
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Canary (${{ matrix.label }})
+    needs: prepare-canary
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+          - label: macOS Intel (x64)
+            platform: macos-15-intel
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin
+          - label: Windows (x64)
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ''
+          - label: Linux (x64)
+            platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            args: ''
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libxdo-dev \
+            patchelf \
+            pkg-config \
+            rpm
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: canary-${{ matrix.platform }}-${{ matrix.target }}
+
+      - name: Stamp canary semver version into manifests
+        shell: bash
+        env:
+          CANARY_VERSION: ${{ needs.prepare-canary.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const v = process.env.CANARY_VERSION;
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            pkg.version = v;
+            fs.writeFileSync("package.json", JSON.stringify(pkg, null, 2) + "\n");
+
+            const conf = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8"));
+            conf.version = v;
+            fs.writeFileSync("src-tauri/tauri.conf.json", JSON.stringify(conf, null, 2) + "\n");
+
+            const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8");
+            fs.writeFileSync("src-tauri/Cargo.toml", cargo.replace(/^version = ".*"$/m, `version = "${v}"`));
+          '
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and upload Tauri canary bundles
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          releaseId: ${{ needs.prepare-canary.outputs.release_id }}
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: true
+          retryAttempts: 2
+          args: ${{ matrix.args }}
+
+  publish-canary:
+    name: Publish Canary Release & Rolling Channel Manifest
+    needs: [prepare-canary, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Build latest.json, publish prerelease, and update rolling canary tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare-canary.outputs.release_id }}
+          TAG: ${{ needs.prepare-canary.outputs.tag }}
+          VERSION: ${{ needs.prepare-canary.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > /tmp/canary-release.json
+
+          python3 - <<'PY'
+          import datetime, json, os, subprocess, sys
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+
+          with open("/tmp/canary-release.json", "r", encoding="utf-8") as f:
+              rel = json.load(f)
+
+          assets = {a["name"]: a for a in rel.get("assets", [])}
+          print("Available canary assets:", sorted(assets.keys()))
+
+          def pick_pair(candidates):
+              for pred in candidates:
+                  for name, asset in sorted(assets.items()):
+                      if pred(name) and f"{name}.sig" in assets:
+                          return asset, assets[f"{name}.sig"]
+              return None, None
+
+          def download_sig(asset_id):
+              out = subprocess.check_output([
+                  "gh", "api",
+                  "-H", "Accept: application/octet-stream",
+                  f"repos/{repo}/releases/assets/{asset_id}",
+              ])
+              return out.decode("utf-8").strip()
+
+          specs = {
+              "darwin-aarch64": [lambda n: n.endswith("_aarch64.app.tar.gz")],
+              "darwin-x86_64": [lambda n: n.endswith("_x64.app.tar.gz")],
+              "windows-x86_64": [
+                  lambda n: n.endswith("_x64-setup.exe"),
+                  lambda n: n.endswith("_x64_en-US.msi"),
+              ],
+              "linux-x86_64": [
+                  lambda n: n.endswith(".AppImage"),
+                  lambda n: n.endswith(".AppImage.tar.gz"),
+              ],
+          }
+
+          platforms = {}
+          missing = []
+          for plat, preds in specs.items():
+              bundle, sig_asset = pick_pair(preds)
+              if not bundle or not sig_asset:
+                  missing.append(plat)
+                  continue
+              sig = download_sig(sig_asset["id"])
+              if not sig:
+                  missing.append(f"{plat} (empty signature)")
+                  continue
+              url = f"https://github.com/{repo}/releases/download/{tag}/{bundle['name']}"
+              platforms[plat] = {"signature": sig, "url": url}
+              print(f"Mapped {plat} -> {bundle['name']}")
+
+          if missing:
+              print(f"ERROR: Missing canary artifacts/signatures for: {', '.join(missing)}", file=sys.stderr)
+              sys.exit(1)
+
+          manifest = {
+              "version": version,
+              "notes": (rel.get("body") or f"GitGud Canary {tag}").strip(),
+              "pub_date": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "platforms": platforms,
+          }
+          with open("/tmp/canary-latest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+          print("Generated /tmp/canary-latest.json successfully")
+          PY
+
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @/tmp/canary-latest.json \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}/assets?name=latest.json" \
+            > /dev/null
+
+          gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" \
+            -F draft=false \
+            -F prerelease=true > /dev/null
+
+          # Update rolling `canary` prerelease pointer so clients always resolve .../releases/download/canary/latest.json
+          ROLLING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq '.[] | select(.tag_name=="canary") | .id' | head -n1 || true)"
+          if [ -z "${ROLLING_ID}" ]; then
+            ROLLING_ID="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/releases" \
+              -f tag_name="canary" \
+              -f target_commitish="canary" \
+              -f name="GitGud Canary Channel (Latest)" \
+              -f body="Rolling manifest pointing to the latest bleeding-edge canary build (${TAG})." \
+              -F draft=false \
+              -F prerelease=true \
+              --jq '.id')"
+          else
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/releases/${ROLLING_ID}" \
+              -f body="Rolling manifest pointing to the latest bleeding-edge canary build (${TAG})." \
+              -F draft=false \
+              -F prerelease=true > /dev/null
+            OLD_ASSET_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases/${ROLLING_ID}" --jq '.assets[] | select(.name=="latest.json") | .id' | head -n1 || true)"
+            if [ -n "${OLD_ASSET_ID}" ]; then
+              gh api -X DELETE "repos/${GITHUB_REPOSITORY}/releases/assets/${OLD_ASSET_ID}"
+            fi
+          fi
+
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @/tmp/canary-latest.json \
+            "https://uploads.github.com/repos/${GITHUB_REPOSITORY}/releases/${ROLLING_ID}/assets?name=latest.json" \
+            > /dev/null
+
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,isPrerelease,url
+          gh release view "canary" --repo "${GITHUB_REPOSITORY}" --json tagName,isDraft,isPrerelease,url,assets

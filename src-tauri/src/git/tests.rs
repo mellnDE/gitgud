@@ -168,6 +168,7 @@ fn test_detect_language_and_activity_streaks() {
             author: "A".into(),
             subject: "c1".into(),
             timestamp: ts(0),
+            branch: None,
         },
         ActivityCommitBrief {
             sha: "2".into(),
@@ -177,6 +178,7 @@ fn test_detect_language_and_activity_streaks() {
             author: "A".into(),
             subject: "c2".into(),
             timestamp: ts(1),
+            branch: None,
         },
         ActivityCommitBrief {
             sha: "3".into(),
@@ -186,6 +188,7 @@ fn test_detect_language_and_activity_streaks() {
             author: "A".into(),
             subject: "c3".into(),
             timestamp: ts(2),
+            branch: None,
         },
     ];
     let act = compute_activity(commits, today);

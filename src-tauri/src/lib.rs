@@ -33,6 +33,7 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("gitgud"));
             let store = Arc::new(ConfigStore::new(config_dir)?);
             let initial_cfg = store.load();
+            let initial_zoom = initial_cfg.settings.ui_zoom.clamp(0.75, 1.50);
             let config = Arc::new(RwLock::new(initial_cfg));
             let (log_tx, mut log_rx) = broadcast::channel::<CommandLogEntry>(256);
             let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
@@ -52,6 +53,9 @@ pub fn run() {
                 #[cfg(not(target_os = "macos"))]
                 {
                     let _ = win.set_decorations(false);
+                }
+                if (initial_zoom - 1.0).abs() > 0.001 {
+                    let _ = win.set_zoom(initial_zoom);
                 }
                 let _ = win.show();
             }
@@ -216,7 +220,11 @@ pub fn run() {
             commands::detect_git_version,
             commands::open_in_editor,
             commands::open_in_terminal,
+            commands::browse_repo_files,
+            commands::read_repo_file,
+            commands::set_ui_zoom,
             commands::check_for_updates,
+            commands::install_channel_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running GitGud application");
