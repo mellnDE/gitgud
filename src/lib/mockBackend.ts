@@ -76,6 +76,7 @@ let mockConfig: AppConfig = {
     checkUpdates: true,
     sshAcceptNewHosts: true,
     sshAgentSocket: '',
+    repoSort: 'custom',
     identityProfiles: [
       {
         id: 'prof-github',
@@ -640,6 +641,41 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     case 'update_settings':
       mockConfig.settings = structuredClone(args.settings as AppSettings);
       return structuredClone(mockConfig.settings) as T;
+    case 'update_tracked_repo': {
+      const repoId = String(args.repoId);
+      const repo = mockConfig.repos.find((r) => r.id === repoId);
+      if (!repo) throw new Error(`Repository not found: ${repoId}`);
+      if (typeof args.name === 'string') {
+        const trimmed = args.name.trim();
+        if (!trimmed) throw new Error('Name cannot be empty');
+        repo.name = trimmed;
+      }
+      if (typeof args.color === 'string') {
+        const trimmed = args.color.trim();
+        if (!/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(trimmed)) {
+          throw new Error('Color must be a hex value like #3b82f6');
+        }
+        repo.color = trimmed;
+      }
+      return structuredClone(repo) as T;
+    }
+    case 'reorder_repos': {
+      const ids = Array.isArray(args.repoIds) ? (args.repoIds as string[]) : [];
+      const byId = new Map(mockConfig.repos.map((r) => [r.id, r]));
+      const ordered: TrackedRepo[] = [];
+      for (const id of ids) {
+        const item = byId.get(id);
+        if (item) {
+          ordered.push(item);
+          byId.delete(id);
+        }
+      }
+      for (const item of byId.values()) {
+        ordered.push(item);
+      }
+      mockConfig.repos = ordered;
+      return structuredClone(mockConfig.repos) as T;
+    }
     case 'list_repo_summaries': {
       const summaries: RepoSummary[] = mockConfig.repos.map((r) => {
         const wt = mockWorkingTrees[r.id] || {
@@ -1139,7 +1175,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
     case 'get_diagnostics':
       return [
-        'GitGud v0.1.3',
+        'GitGud v0.1.4',
         'OS: macos (aarch64)',
         'Git: git version 2.56.1 (preview)',
         `Auto-fetch: enabled=${mockConfig.settings.autoFetchEnabled} (interval=${mockConfig.settings.autoFetchIntervalMinutes}m, include_ssh=${mockConfig.settings.autoFetchSsh})`,
@@ -1161,8 +1197,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return undefined as T;
     case 'check_for_updates':
       return {
-        currentVersion: '0.1.3',
-        latestVersion: '0.1.3',
+        currentVersion: '0.1.4',
+        latestVersion: '0.1.4',
         hasUpdate: false,
         releaseUrl: 'https://github.com/mellnDE/gitgud/releases/latest',
         releaseNotes: '',

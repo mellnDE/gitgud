@@ -48,6 +48,14 @@ pub fn run() {
             };
             app.manage(state);
 
+            if let Some(win) = app.get_webview_window("main") {
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = win.set_decorations(false);
+                }
+                let _ = win.show();
+            }
+
             // Forward git command logs to frontend and keep bounded ring buffer for diagnostics
             let handle_for_logs = app.handle().clone();
             let logs_buf = Arc::clone(&recent_logs);
@@ -140,6 +148,8 @@ pub fn run() {
             commands::remove_repo,
             commands::toggle_pin_repo,
             commands::rename_tracked_repo,
+            commands::update_tracked_repo,
+            commands::reorder_repos,
             commands::scan_directory,
             commands::clone_repository,
             commands::init_repository,

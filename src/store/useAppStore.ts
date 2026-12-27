@@ -53,6 +53,8 @@ interface AppStoreState {
   addRepoModalOpen: boolean;
   addRepoInitialTab: 'local' | 'scan' | 'clone' | 'init';
   settingsModalOpen: boolean;
+  settingsFocusSection: 'profiles' | null;
+  editingRepoId: string | null;
   confirmRequest: ConfirmRequest | null;
 
   commandLogs: CommandLogEntry[];
@@ -77,6 +79,9 @@ interface AppStoreState {
   openAddRepoModal: (tab?: 'local' | 'scan' | 'clone' | 'init') => void;
   closeAddRepoModal: () => void;
   setSettingsModalOpen: (v: boolean) => void;
+  openSettingsModal: (section?: 'profiles' | null) => void;
+  clearSettingsFocusSection: () => void;
+  setEditingRepoId: (repoId: string | null) => void;
   askConfirm: (req: ConfirmRequest | null) => void;
 
   pushToast: (kind: ToastMessage['kind'], text: string) => void;
@@ -95,6 +100,8 @@ interface AppStoreState {
     fn: (repoId: string) => Promise<unknown>,
     successMsg?: string,
   ) => Promise<boolean>;
+  updateRepo: (repoId: string, patch: { name?: string; color?: string }) => Promise<boolean>;
+  reorderRepos: (repoIds: string[]) => Promise<void>;
   removeRepo: (repoId: string) => Promise<void>;
   togglePin: (repoId: string) => Promise<void>;
   checkUpdates: (silent?: boolean) => Promise<void>;
@@ -114,6 +121,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   sshAcceptNewHosts: true,
   sshAgentSocket: '',
   identityProfiles: [],
+  repoSort: 'custom',
 };
 
 function applyThemeToDocument(theme: ThemeMode) {
@@ -152,6 +160,8 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   addRepoModalOpen: false,
   addRepoInitialTab: 'local',
   settingsModalOpen: false,
+  settingsFocusSection: null,
+  editingRepoId: null,
   confirmRequest: null,
 
   commandLogs: [],
@@ -286,7 +296,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   openAddRepoModal: (tab = 'local') =>
     set({ addRepoModalOpen: true, addRepoInitialTab: tab }),
   closeAddRepoModal: () => set({ addRepoModalOpen: false }),
-  setSettingsModalOpen: (v) => set({ settingsModalOpen: v }),
+  setSettingsModalOpen: (v) =>
+    set(v ? { settingsModalOpen: true } : { settingsModalOpen: false, settingsFocusSection: null }),
+  openSettingsModal: (section = null) =>
+    set({ settingsModalOpen: true, settingsFocusSection: section }),
+  clearSettingsFocusSection: () => set({ settingsFocusSection: null }),
+  setEditingRepoId: (repoId) => set({ editingRepoId: repoId }),
   askConfirm: (req) => set({ confirmRequest: req }),
 
   pushToast: (kind, text) => {
@@ -399,6 +414,47 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       return false;
     } finally {
       set({ busyAction: null });
+    }
+  },
+
+  updateRepo: async (repoId, patch) => {
+    try {
+      const updated = await api.updateTrackedRepo(repoId, patch.name, patch.color);
+      set((s) => ({
+        repos: s.repos.map((r) => (r.id === repoId ? updated : r)),
+        summaries: s.summaries.map((sum) =>
+          sum.id === repoId ? { ...sum, name: updated.name } : sum,
+        ),
+      }));
+      get().pushToast('success', `Updated "${updated.name}"`);
+      return true;
+    } catch (err) {
+      get().pushToast('error', String(err));
+      return false;
+    }
+  },
+
+  reorderRepos: async (repoIds) => {
+    const prevRepos = get().repos;
+    const byId = new Map(prevRepos.map((r) => [r.id, r]));
+    const nextRepos: TrackedRepo[] = [];
+    for (const id of repoIds) {
+      const item = byId.get(id);
+      if (item) {
+        nextRepos.push(item);
+        byId.delete(id);
+      }
+    }
+    for (const item of byId.values()) {
+      nextRepos.push(item);
+    }
+    set({ repos: nextRepos });
+    try {
+      const saved = await api.reorderRepos(nextRepos.map((r) => r.id));
+      set({ repos: saved });
+    } catch (err) {
+      set({ repos: prevRepos });
+      get().pushToast('error', `Failed to reorder repositories: ${err}`);
     }
   },
 

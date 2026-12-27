@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   KeyRound,
   RefreshCw,
-  ShieldCheck,
+  Settings,
   UserCheck,
 } from 'lucide-react';
 import { api } from '../../lib/tauri';
@@ -12,12 +13,20 @@ import { useAppStore } from '../../store/useAppStore';
 import type { SshTestResult } from '../../types/git';
 
 export function IdentityPopover() {
-  const { activeRepoId, repoIdentity, settings, updateSettings, refreshIdentity, pushToast } =
-    useAppStore();
+  const {
+    activeRepoId,
+    repoIdentity,
+    settings,
+    updateSettings,
+    refreshIdentity,
+    openSettingsModal,
+    pushToast,
+  } = useAppStore();
   const [open, setOpen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
-  const [scope, setScope] = useState<'local' | 'global'>('local');
+  const [applyGlobal, setApplyGlobal] = useState(false);
   const [saving, setSaving] = useState(false);
   const [testingSsh, setTestingSsh] = useState(false);
   const [sshResult, setSshResult] = useState<SshTestResult | null>(null);
@@ -31,7 +40,8 @@ export function IdentityPopover() {
     if (!open) return;
     setName(repoIdentity?.userName ?? '');
     setEmail(repoIdentity?.userEmail ?? '');
-    setScope('local');
+    setApplyGlobal(false);
+    setEditorOpen(settings.identityProfiles.length === 0);
     const onDocClick = (e: MouseEvent) => {
       const anchor = ref.current?.closest('.popover-anchor');
       if (anchor && anchor.contains(e.target as Node)) return;
@@ -46,7 +56,7 @@ export function IdentityPopover() {
       window.removeEventListener('mousedown', onDocClick);
       window.removeEventListener('keydown', onKey);
     };
-  }, [open, repoIdentity]);
+  }, [open, repoIdentity, settings.identityProfiles.length]);
 
   if (!activeRepoId) return null;
 
@@ -71,7 +81,13 @@ export function IdentityPopover() {
     try {
       const targetName = override ? override.name : useEmptyLocalReset ? '' : name;
       const targetEmail = override ? override.email : useEmptyLocalReset ? '' : email;
-      const targetScope = override ? override.scope : useEmptyLocalReset ? 'local' : scope;
+      const targetScope = override
+        ? override.scope
+        : useEmptyLocalReset
+          ? 'local'
+          : applyGlobal
+            ? 'global'
+            : 'local';
       const updated = await api.setRepoIdentity(activeRepoId, targetName, targetEmail, targetScope);
       useAppStore.setState({ repoIdentity: updated });
       setName(updated.userName ?? '');
@@ -80,9 +96,14 @@ export function IdentityPopover() {
         'success',
         override?.msg ??
           (useEmptyLocalReset
-            ? 'Cleared local override (using global identity)'
-            : `Saved ${targetScope} commit identity`),
+            ? 'Reset to global commit author'
+            : targetScope === 'global'
+              ? 'Saved global commit author'
+              : 'Saved commit author for this repo'),
       );
+      if (!override && !useEmptyLocalReset) {
+        setEditorOpen(false);
+      }
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -129,12 +150,13 @@ export function IdentityPopover() {
     await handleSave(false, {
       name: trimmedName,
       email: trimmedEmail,
-      scope: 'local',
+      scope: applyGlobal ? 'global' : 'local',
       msg: host
-        ? `Saved local identity & bound profile to ${host}`
-        : `Saved local identity & profile "${label}"`,
+        ? `Saved profile & bound to ${host}`
+        : `Saved profile "${label}"`,
     });
     await updateSettings({ identityProfiles: nextProfiles });
+    setEditorOpen(false);
   };
 
   const handleUseSshForCommits = async () => {
@@ -148,10 +170,14 @@ export function IdentityPopover() {
         name: nextName,
         email: nextEmail,
         scope: 'local',
-        msg: `Applied ${sshResult.accountName} commit identity (click Save & Bind to remember for ${sshResult.host})`,
+        msg: `Applied ${sshResult.accountName} for commits in this repo`,
       });
     } else {
-      pushToast('info', `Prefilled name "${nextName}" — enter your ${sshResult.host} email and click Save`);
+      setEditorOpen(true);
+      pushToast(
+        'info',
+        `Prefilled "${nextName}" — enter your ${sshResult.host} email and click Apply`,
+      );
     }
   };
 
@@ -179,11 +205,16 @@ export function IdentityPopover() {
 
   const hasLocalOverride =
     repoIdentity?.userNameScope === 'local' || repoIdentity?.userEmailScope === 'local';
-
-  const matchedProfile =
-    repoIdentity?.matchedProfileMismatch && repoIdentity.matchedProfileId
-      ? settings.identityProfiles.find((p) => p.id === repoIdentity.matchedProfileId)
-      : undefined;
+  const scopeLabel =
+    repoIdentity?.userEmailScope === 'local'
+      ? 'Repo'
+      : repoIdentity?.userEmailScope === 'global'
+        ? 'Global'
+        : 'Unset';
+  const remoteHostLower = repoIdentity?.remoteHost?.trim().toLowerCase() ?? '';
+  const sshEmailAlreadyMatches =
+    Boolean(sshResult?.suggestedEmail) &&
+    repoIdentity?.userEmail?.toLowerCase() === sshResult?.suggestedEmail?.toLowerCase();
 
   return (
     <div className="popover-anchor">
@@ -194,7 +225,7 @@ export function IdentityPopover() {
           setOpen((v) => !v);
           if (!open) refreshIdentity(activeRepoId);
         }}
-        title="Inspect Push & Commit Account"
+        title="Inspect Push & Commit Identity"
       >
         {transport === 'ssh' ? <KeyRound size={12} /> : <UserCheck size={12} />}
         <span className="truncate" style={{ maxWidth: 155 }}>
@@ -214,12 +245,9 @@ export function IdentityPopover() {
       </button>
 
       {open && (
-        <div ref={ref} className="popover-panel" style={{ width: 356 }}>
+        <div ref={ref} className="popover-panel" style={{ width: 320 }}>
           <div className="popover-header">
-            <span className="row" style={{ gap: 6 }}>
-              <ShieldCheck size={13} />
-              Push &amp; Commit Identity
-            </span>
+            <span>Identity</span>
             <button
               type="button"
               className="icon-btn"
@@ -231,207 +259,156 @@ export function IdentityPopover() {
             </button>
           </div>
 
-          <div className="popover-body" style={{ gap: 12 }}>
-            {/* Push Account (Remote Transport) */}
+          <div className="popover-body" style={{ padding: 10, gap: 10 }}>
+            {/* Compact Remote Push Card */}
+            {repoIdentity?.pushUrl ? (
+              <div
+                style={{
+                  padding: '8px 9px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--bg-elevated)',
+                  border: '1px solid var(--border-subtle)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 5,
+                }}
+                title={repoIdentity.pushUrl}
+              >
+                <div className="row-between" style={{ gap: 6 }}>
+                  <div className="row" style={{ gap: 6, minWidth: 0 }}>
+                    <span className="badge badge-accent">{transport.toUpperCase()}</span>
+                    <strong className="truncate" style={{ fontSize: 12 }}>
+                      {repoIdentity.remoteHost ?? repoIdentity.remoteName ?? 'remote'}
+                    </strong>
+                  </div>
+                  {transport === 'ssh' ? (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ height: 22, fontSize: 11, padding: '0 7px' }}
+                      disabled={testingSsh}
+                      onClick={handleTestSsh}
+                    >
+                      {testingSsh ? 'Verifying…' : 'Verify'}
+                    </button>
+                  ) : (
+                    <span className="muted truncate" style={{ fontSize: 11 }}>
+                      {repoIdentity.pushAccount ?? 'Prompt on push'}
+                    </span>
+                  )}
+                </div>
+
+                <div className="muted truncate" style={{ fontSize: 11 }}>
+                  {repoIdentity.remoteName ?? 'origin'}
+                  {transport === 'ssh' && repoIdentity.sshAgentName
+                    ? ` · ${repoIdentity.sshAgentName}`
+                    : ''}
+                  {(transport === 'https' || transport === 'http') && repoIdentity.credentialHelper
+                    ? ` · ${repoIdentity.credentialHelper}`
+                    : ''}
+                </div>
+
+                {sshResult && (
+                  <div
+                    className="row-between"
+                    style={{
+                      fontSize: 11,
+                      padding: '5px 7px',
+                      borderRadius: 'var(--radius-xs)',
+                      background: sshResult.authenticated
+                        ? 'var(--success-soft)'
+                        : 'var(--danger-soft)',
+                      color: sshResult.authenticated
+                        ? 'var(--success-text)'
+                        : 'var(--danger-text)',
+                      gap: 6,
+                    }}
+                  >
+                    <span className="row truncate" style={{ gap: 5, minWidth: 0 }}>
+                      {sshResult.authenticated ? (
+                        <CheckCircle2 size={12} style={{ flexShrink: 0 }} />
+                      ) : (
+                        <AlertTriangle size={12} style={{ flexShrink: 0 }} />
+                      )}
+                      <span className="truncate">
+                        {sshResult.authenticated && sshResult.accountName
+                          ? sshResult.accountName
+                          : sshResult.message}
+                      </span>
+                    </span>
+                    {sshResult.authenticated &&
+                      sshResult.accountName &&
+                      !sshEmailAlreadyMatches && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-success"
+                          style={{ height: 20, fontSize: 10.5, padding: '0 6px', flexShrink: 0 }}
+                          disabled={saving}
+                          onClick={handleUseSshForCommits}
+                        >
+                          Use for commits
+                        </button>
+                      )}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                No remote configured.
+              </div>
+            )}
+
+            {/* Minimalist Commit Author Section */}
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              <div className="sidebar-section-label" style={{ padding: 0 }}>
-                <span>Push Account (Remote)</span>
-                {repoIdentity?.remoteName && (
-                  <span className="mono">{repoIdentity.remoteName}</span>
+              <div className="row-between">
+                <span className="sidebar-section-label" style={{ padding: 0 }}>
+                  Commit Author
+                </span>
+                <span className="muted" style={{ fontSize: 10.5 }}>
+                  {scopeLabel}
+                </span>
+              </div>
+
+              <div
+                className="row-between"
+                style={{
+                  fontSize: 12,
+                  padding: '2px 2px',
+                  gap: 6,
+                }}
+                title={repoIdentity?.warnings.join('\n') || 'Author written into new commits'}
+              >
+                <div className="truncate" style={{ minWidth: 0 }}>
+                  <strong>{repoIdentity?.userName ?? 'Unset'}</strong>{' '}
+                  <span className="muted mono" style={{ fontSize: 11 }}>
+                    &lt;{repoIdentity?.userEmail ?? 'no email'}&gt;
+                  </span>
+                </div>
+                {(repoIdentity?.warnings.length ?? 0) > 0 && (
+                  <AlertTriangle
+                    size={13}
+                    style={{ color: 'var(--warning)', flexShrink: 0 }}
+                  />
                 )}
               </div>
 
-              {repoIdentity?.pushUrl ? (
-                <div
-                  style={{
-                    padding: '8px 10px',
-                    borderRadius: 'var(--radius-sm)',
-                    background: 'var(--bg-elevated)',
-                    border: '1px solid var(--border-subtle)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 5,
-                  }}
-                >
-                  <div className="row-between">
-                    <span className="badge badge-accent">{transport.toUpperCase()}</span>
-                    {repoIdentity.credentialHelper && (
-                      <span className="muted mono" style={{ fontSize: 10.5 }}>
-                        helper: {repoIdentity.credentialHelper}
-                      </span>
-                    )}
-                    {repoIdentity.sshIdentityFile && (
-                      <span className="muted mono truncate" style={{ fontSize: 10.5, maxWidth: 180 }}>
-                        {repoIdentity.sshIdentityFile}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mono muted truncate" style={{ fontSize: 11 }} title={repoIdentity.pushUrl}>
-                    {repoIdentity.pushUrl}
-                  </div>
-                  {(transport === 'https' || transport === 'http') && (
-                    <div style={{ fontSize: 12 }}>
-                      Authenticated user:{' '}
-                      <strong>{repoIdentity.pushAccount ?? 'Not cached (helper prompts on push)'}</strong>
-                    </div>
-                  )}
-                  {transport === 'ssh' && (
-                    <div className="col" style={{ gap: 6 }}>
-                      <div className="muted" style={{ fontSize: 11.5 }}>
-                        Agent:{' '}
-                        <strong style={{ color: 'var(--text-primary)' }}>
-                          {repoIdentity.sshAgentName ?? 'None detected'}
-                        </strong>
-                        {repoIdentity.sshAgentKeyCount !== null && (
-                          <span>
-                            {' '}
-                            ({repoIdentity.sshAgentKeyCount} key{repoIdentity.sshAgentKeyCount === 1 ? '' : 's'})
-                          </span>
-                        )}
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={testingSsh}
-                        onClick={handleTestSsh}
-                      >
-                        <KeyRound size={11} />
-                        {testingSsh ? 'Testing SSH…' : 'Verify SSH Account'}
-                      </button>
-                      {sshResult && (
-                        <div
-                          style={{
-                            fontSize: 11.5,
-                            padding: '6px 8px',
-                            borderRadius: 'var(--radius-xs)',
-                            background: sshResult.authenticated ? 'var(--success-soft)' : 'var(--danger-soft)',
-                            color: sshResult.authenticated ? 'var(--success-text)' : 'var(--danger-text)',
-                            display: 'flex',
-                            flexDirection: 'column',
-                            gap: 6,
-                          }}
-                        >
-                          <div className="row" style={{ gap: 6, alignItems: 'flex-start' }}>
-                            {sshResult.authenticated ? (
-                              <CheckCircle2 size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                            ) : (
-                              <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                            )}
-                            <span style={{ wordBreak: 'break-word' }}>
-                              {sshResult.authenticated && sshResult.accountName
-                                ? `Authenticated as ${sshResult.accountName}`
-                                : sshResult.message}
-                              {sshResult.authenticated && sshResult.agentUsed && (
-                                <span style={{ opacity: 0.85 }}> · via {sshResult.agentUsed}</span>
-                              )}
-                            </span>
-                          </div>
-                          {sshResult.authenticated && sshResult.accountName && (
-                            <button
-                              type="button"
-                              className="btn btn-sm btn-success"
-                              style={{ alignSelf: 'flex-start', height: 24, fontSize: 11 }}
-                              disabled={saving}
-                              onClick={handleUseSshForCommits}
-                            >
-                              Use {sshResult.accountName} for Commits
-                            </button>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="muted" style={{ fontSize: 12 }}>
-                  No remote configured for this repository.
-                </div>
-              )}
-            </div>
-
-            {/* Host-Profile Mismatch Banner */}
-            {matchedProfile && (
-              <div
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--warning-soft)',
-                  color: 'var(--warning-text)',
-                  fontSize: 11.5,
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'space-between',
-                  gap: 8,
-                }}
-              >
-                <span>
-                  Host <strong className="mono">{repoIdentity?.remoteHost}</strong> matches profile{' '}
-                  <strong>{matchedProfile.label}</strong>
-                </span>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  style={{ height: 24, fontSize: 11, flexShrink: 0 }}
-                  disabled={saving}
-                  onClick={() =>
-                    handleSave(false, {
-                      name: matchedProfile.userName,
-                      email: matchedProfile.userEmail,
-                      scope: 'local',
-                      msg: `Switched commit author to ${matchedProfile.label}`,
-                    })
-                  }
-                >
-                  Switch Now
-                </button>
-              </div>
-            )}
-
-            {/* Warnings */}
-            {(repoIdentity?.warnings.length ?? 0) > 0 && (
-              <div
-                style={{
-                  padding: '8px 10px',
-                  borderRadius: 'var(--radius-sm)',
-                  background: 'var(--warning-soft)',
-                  color: 'var(--warning-text)',
-                  fontSize: 11.5,
-                  display: 'flex',
-                  flexDirection: 'column',
-                  gap: 4,
-                }}
-              >
-                {repoIdentity?.warnings.map((w, i) => (
-                  <div key={i} className="row" style={{ alignItems: 'flex-start', gap: 6 }}>
-                    <AlertTriangle size={12} style={{ flexShrink: 0, marginTop: 2 }} />
-                    <span>{w}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {/* Commit Author */}
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8, borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
-              <div className="sidebar-section-label" style={{ padding: 0 }}>
-                <span>Commit Author</span>
-                <span className="badge badge-neutral">
-                  {repoIdentity?.userEmailScope ?? 'unset'}
-                </span>
-              </div>
-
+              {/* Clean Radio-Style Profile List */}
               {settings.identityProfiles.length > 0 && (
-                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                <div className="profile-list">
                   {settings.identityProfiles.map((p) => {
                     const active =
-                      repoIdentity?.userEmail?.toLowerCase() === p.userEmail.toLowerCase();
+                      (repoIdentity?.userEmail ?? '').toLowerCase() ===
+                        p.userEmail.trim().toLowerCase() &&
+                      (repoIdentity?.userName ?? '').trim() === p.userName.trim();
+                    const hostMatch =
+                      remoteHostLower.length > 0 &&
+                      p.matchHosts.some((h) => h.trim().toLowerCase() === remoteHostLower);
                     return (
                       <button
                         key={p.id}
                         type="button"
-                        className={`btn btn-sm ${active ? 'btn-primary' : ''}`}
-                        style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                        className={`profile-list-item ${active ? 'active' : ''}`}
                         disabled={saving}
-                        title={`${p.userName} <${p.userEmail}>`}
                         onClick={() =>
                           handleSave(false, {
                             name: p.userName,
@@ -441,86 +418,135 @@ export function IdentityPopover() {
                           })
                         }
                       >
-                        {p.label}
+                        <span className="profile-list-radio">
+                          {active && <Check size={10} strokeWidth={2.5} />}
+                        </span>
+                        <div style={{ minWidth: 0, flex: 1, display: 'flex', flexDirection: 'column', gap: 1 }}>
+                          <div className="row" style={{ gap: 5 }}>
+                            <span className="truncate" style={{ fontSize: 12, fontWeight: 540 }}>
+                              {p.label}
+                            </span>
+                            {hostMatch && (
+                              <span className="badge badge-neutral" style={{ fontSize: 9.5, padding: '0 4px' }}>
+                                Match
+                              </span>
+                            )}
+                          </div>
+                          <span className="muted mono truncate" style={{ fontSize: 10.5 }}>
+                            {p.userEmail}
+                          </span>
+                        </div>
                       </button>
                     );
                   })}
-                  {hasLocalOverride && (
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      style={{ height: 24, fontSize: 11, padding: '0 8px' }}
-                      disabled={saving}
-                      onClick={() => handleSave(true)}
-                    >
-                      Global
-                    </button>
-                  )}
                 </div>
               )}
 
-              <label className="field-label">
-                Name
-                <input
-                  className="input"
-                  style={{ height: 29 }}
-                  placeholder="Your Name"
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                />
-              </label>
-              <label className="field-label">
-                Email (links commits on GitHub)
-                <input
-                  className="input mono"
-                  style={{ height: 29 }}
-                  placeholder="you@users.noreply.github.com"
-                  value={email}
-                  onChange={(e) => setEmail(e.target.value)}
-                />
-              </label>
-              <div className="segmented" style={{ width: '100%' }}>
+              {/* Subtle Footer Links */}
+              <div
+                className="row-between"
+                style={{
+                  borderTop: '1px solid var(--border-subtle)',
+                  paddingTop: 6,
+                  marginTop: 2,
+                }}
+              >
+                <div className="row" style={{ gap: 4 }}>
+                  <button
+                    type="button"
+                    className="link-btn accent"
+                    onClick={() => setEditorOpen((v) => !v)}
+                  >
+                    {editorOpen ? 'Hide editor' : 'Custom…'}
+                  </button>
+                  {hasLocalOverride && (
+                    <button
+                      type="button"
+                      className="link-btn"
+                      disabled={saving}
+                      onClick={() => handleSave(true)}
+                    >
+                      Reset to global
+                    </button>
+                  )}
+                </div>
                 <button
                   type="button"
-                  style={{ flex: 1, justifyContent: 'center' }}
-                  className={scope === 'local' ? 'active' : ''}
-                  onClick={() => setScope('local')}
+                  className="link-btn"
+                  onClick={() => {
+                    setOpen(false);
+                    openSettingsModal('profiles');
+                  }}
                 >
-                  This Repo (local)
-                </button>
-                <button
-                  type="button"
-                  style={{ flex: 1, justifyContent: 'center' }}
-                  className={scope === 'global' ? 'active' : ''}
-                  onClick={() => setScope('global')}
-                >
-                  Global
-                </button>
-              </div>
-              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  style={{ flex: 1 }}
-                  disabled={saving}
-                  onClick={() => handleSave(false)}
-                >
-                  {saving ? 'Saving…' : 'Save Identity'}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={saving || !name.trim() || !email.trim()}
-                  onClick={handleSaveAndBindProfile}
-                  title={
-                    repoIdentity?.remoteHost
-                      ? `Save locally and auto-use for ${repoIdentity.remoteHost}`
-                      : 'Save locally and add to quick-switch profiles'
-                  }
-                >
-                  {repoIdentity?.remoteHost ? `Bind to ${repoIdentity.remoteHost}` : 'Save as Profile'}
+                  <Settings size={11} />
+                  Manage Profiles
                 </button>
               </div>
+
+              {/* Collapsed-by-default Inline Custom Editor */}
+              {editorOpen && (
+                <div
+                  style={{
+                    borderTop: '1px solid var(--border-subtle)',
+                    paddingTop: 8,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 6,
+                  }}
+                >
+                  <input
+                    className="input"
+                    style={{ height: 28, fontSize: 12 }}
+                    placeholder="Name"
+                    aria-label="Commit author name"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                  />
+                  <input
+                    className="input mono"
+                    style={{ height: 28, fontSize: 12 }}
+                    placeholder="you@users.noreply.github.com"
+                    aria-label="Commit author email"
+                    value={email}
+                    onChange={(e) => setEmail(e.target.value)}
+                  />
+                  <label
+                    className="row"
+                    style={{ gap: 6, fontSize: 11, color: 'var(--text-secondary)', cursor: 'pointer' }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={applyGlobal}
+                      onChange={(e) => setApplyGlobal(e.target.checked)}
+                    />
+                    Apply globally (default for all repos)
+                  </label>
+                  <div className="row" style={{ gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      style={{ flex: 1 }}
+                      disabled={saving}
+                      onClick={() => handleSave(false)}
+                    >
+                      {saving ? 'Saving…' : 'Apply'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={saving || !name.trim() || !email.trim()}
+                      onClick={handleSaveAndBindProfile}
+                      title={
+                        repoIdentity?.remoteHost
+                          ? `Save and bind profile to ${repoIdentity.remoteHost}`
+                          : 'Save as quick-switch profile'
+                      }
+                    >
+                      Save Profile
+                    </button>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

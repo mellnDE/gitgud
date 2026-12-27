@@ -1,6 +1,6 @@
 [package]
 name = "gitgud"
-version = "0.1.3"
+version = "0.1.4"
 description = "A fast, visual, cross-platform Git GUI & multi-repo project manager"
 authors = ["mellnDE"]
 license = "MIT"

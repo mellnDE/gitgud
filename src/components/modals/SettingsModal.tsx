@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ClipboardCopy, Download, ExternalLink, Plus, RefreshCw, Trash2, X } from 'lucide-react';
+import { ClipboardCopy, Download, ExternalLink, Pencil, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { api, openExternalUrl } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { IdentityProfile, SshEnvironmentInfo, ThemeMode } from '../../types/git';
@@ -7,6 +7,8 @@ import type { IdentityProfile, SshEnvironmentInfo, ThemeMode } from '../../types
 export function SettingsModal() {
   const {
     settingsModalOpen,
+    settingsFocusSection,
+    clearSettingsFocusSection,
     setSettingsModalOpen,
     settings,
     updateSettings,
@@ -29,6 +31,12 @@ export function SettingsModal() {
   const [profEmail, setProfEmail] = useState('');
   const [profHosts, setProfHosts] = useState('');
 
+  const [editingProfileId, setEditingProfileId] = useState<string | null>(null);
+  const [editLabel, setEditLabel] = useState('');
+  const [editName, setEditName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editHosts, setEditHosts] = useState('');
+
   const loadSshAgents = async (probeKeys = false) => {
     setLoadingAgents(true);
     try {
@@ -42,11 +50,24 @@ export function SettingsModal() {
   };
 
   useEffect(() => {
-    if (!settingsModalOpen) return;
+    if (!settingsModalOpen) {
+      setEditingProfileId(null);
+      return;
+    }
     loadSshAgents(false);
     const cur = settings.sshAgentSocket.trim();
     setCustomMode(Boolean(cur));
   }, [settingsModalOpen, settings.sshAgentSocket]);
+
+  useEffect(() => {
+    if (!settingsModalOpen || settingsFocusSection !== 'profiles') return;
+    window.setTimeout(() => {
+      document
+        .getElementById('settings-identity-profiles')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      clearSettingsFocusSection();
+    }, 30);
+  }, [settingsModalOpen, settingsFocusSection, clearSettingsFocusSection]);
 
   if (!settingsModalOpen) return null;
 
@@ -108,7 +129,37 @@ export function SettingsModal() {
     pushToast('success', `Added identity profile "${label}"`);
   };
 
+  const startEditProfile = (p: IdentityProfile) => {
+    setEditingProfileId(p.id);
+    setEditLabel(p.label);
+    setEditName(p.userName);
+    setEditEmail(p.userEmail);
+    setEditHosts(p.matchHosts.join(', '));
+  };
+
+  const handleSaveEditProfile = async () => {
+    if (!editingProfileId) return;
+    const userName = editName.trim();
+    const userEmail = editEmail.trim();
+    if (!userName || !userEmail) {
+      pushToast('error', 'Enter both name and email for the identity profile');
+      return;
+    }
+    const label = editLabel.trim() || userName;
+    const matchHosts = editHosts
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    const next = settings.identityProfiles.map((p) =>
+      p.id === editingProfileId ? { ...p, label, userName, userEmail, matchHosts } : p,
+    );
+    await updateSettings({ identityProfiles: next });
+    setEditingProfileId(null);
+    pushToast('success', `Updated identity profile "${label}"`);
+  };
+
   const handleDeleteProfile = async (id: string) => {
+    if (editingProfileId === id) setEditingProfileId(null);
     const next = settings.identityProfiles.filter((p) => p.id !== id);
     await updateSettings({ identityProfiles: next });
     pushToast('info', 'Removed identity profile');
@@ -376,7 +427,10 @@ export function SettingsModal() {
           </div>
 
           {/* Saved Identity Profiles */}
-          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <div
+            id="settings-identity-profiles"
+            style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}
+          >
             <div>
               <div style={{ fontWeight: 540 }}>Saved Identity Profiles</div>
               <div className="muted" style={{ fontSize: 11.5 }}>
@@ -386,42 +440,120 @@ export function SettingsModal() {
 
             {settings.identityProfiles.length > 0 ? (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {settings.identityProfiles.map((p) => (
-                  <div
-                    key={p.id}
-                    className="row-between"
-                    style={{
-                      padding: '6px 9px',
-                      borderRadius: 'var(--radius-sm)',
-                      background: 'var(--bg-elevated)',
-                      border: '1px solid var(--border-subtle)',
-                      gap: 8,
-                    }}
-                  >
-                    <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
-                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-                        <strong style={{ fontSize: 12 }}>{p.label}</strong>
-                        {p.matchHosts.map((h) => (
-                          <span key={h} className="badge badge-neutral mono" style={{ fontSize: 10 }}>
-                            {h}
-                          </span>
-                        ))}
-                      </div>
-                      <span className="muted mono truncate" style={{ fontSize: 11 }}>
-                        {p.userName} &lt;{p.userEmail}&gt;
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      title={`Delete ${p.label}`}
-                      aria-label={`Delete ${p.label}`}
-                      onClick={() => handleDeleteProfile(p.id)}
+                {settings.identityProfiles.map((p) =>
+                  editingProfileId === p.id ? (
+                    <div
+                      key={p.id}
+                      style={{
+                        padding: '8px 9px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--bg-elevated)',
+                        border: '1px solid var(--accent)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 6,
+                      }}
                     >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                ))}
+                      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                        <input
+                          className="input"
+                          style={{ height: 28, fontSize: 12 }}
+                          placeholder="Label"
+                          aria-label="Edit profile label"
+                          value={editLabel}
+                          onChange={(e) => setEditLabel(e.target.value)}
+                        />
+                        <input
+                          className="input"
+                          style={{ height: 28, fontSize: 12 }}
+                          placeholder="Name"
+                          aria-label="Edit profile name"
+                          value={editName}
+                          onChange={(e) => setEditName(e.target.value)}
+                        />
+                        <input
+                          className="input mono"
+                          style={{ height: 28, fontSize: 12 }}
+                          placeholder="Email"
+                          aria-label="Edit profile email"
+                          value={editEmail}
+                          onChange={(e) => setEditEmail(e.target.value)}
+                        />
+                        <input
+                          className="input mono"
+                          style={{ height: 28, fontSize: 12 }}
+                          placeholder="Match hosts (e.g. github.com)"
+                          aria-label="Edit profile match hosts"
+                          value={editHosts}
+                          onChange={(e) => setEditHosts(e.target.value)}
+                        />
+                      </div>
+                      <div className="row" style={{ gap: 6, justifyContent: 'flex-end' }}>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => setEditingProfileId(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-primary"
+                          disabled={!editName.trim() || !editEmail.trim()}
+                          onClick={handleSaveEditProfile}
+                        >
+                          Save
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div
+                      key={p.id}
+                      className="row-between"
+                      style={{
+                        padding: '6px 9px',
+                        borderRadius: 'var(--radius-sm)',
+                        background: 'var(--bg-elevated)',
+                        border: '1px solid var(--border-subtle)',
+                        gap: 8,
+                      }}
+                    >
+                      <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                        <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                          <strong style={{ fontSize: 12 }}>{p.label}</strong>
+                          {p.matchHosts.map((h) => (
+                            <span key={h} className="badge badge-neutral mono" style={{ fontSize: 10 }}>
+                              {h}
+                            </span>
+                          ))}
+                        </div>
+                        <span className="muted mono truncate" style={{ fontSize: 11 }}>
+                          {p.userName} &lt;{p.userEmail}&gt;
+                        </span>
+                      </div>
+                      <div className="row" style={{ gap: 2, flexShrink: 0 }}>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={`Edit ${p.label}`}
+                          aria-label={`Edit ${p.label}`}
+                          onClick={() => startEditProfile(p)}
+                        >
+                          <Pencil size={12} />
+                        </button>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title={`Delete ${p.label}`}
+                          aria-label={`Delete ${p.label}`}
+                          onClick={() => handleDeleteProfile(p.id)}
+                        >
+                          <Trash2 size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ),
+                )}
               </div>
             ) : (
               <div className="muted" style={{ fontSize: 11.5 }}>
@@ -464,7 +596,7 @@ export function SettingsModal() {
               <input
                 className="input mono"
                 style={{ height: 28, fontSize: 12 }}
-                placeholder="Auto-match hosts (e.g. github.com)"
+                placeholder="Match hosts (e.g. github.com)"
                 aria-label="Profile auto-match hosts"
                 value={profHosts}
                 onChange={(e) => setProfHosts(e.target.value)}
@@ -488,7 +620,7 @@ export function SettingsModal() {
               <div>
                 <div style={{ fontWeight: 540 }}>GitGud Updates</div>
                 <div className="muted" style={{ fontSize: 11.5 }}>
-                  Current version: v{updateInfo?.currentVersion ?? '0.1.3'}
+                  Current version: v{updateInfo?.currentVersion ?? '0.1.4'}
                   {updateInfo?.hasUpdate && ` · v${updateInfo.latestVersion} available`}
                 </div>
               </div>

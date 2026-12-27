@@ -24,6 +24,21 @@ use crate::models::{
     TrackedRepo, WorkingTreeStatus,
 };
 
+pub fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+pub fn canonicalize_clean(path: &Path) -> PathBuf {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    PathBuf::from(strip_windows_verbatim_prefix(&canonical.to_string_lossy()))
+}
+
 pub fn ensure_safe_relative_path(repo_root: &Path, rel: &str) -> Result<PathBuf, AppError> {
     let p = Path::new(rel);
     if p.is_absolute() {
@@ -107,7 +122,7 @@ pub async fn scan_directory_for_repos(
 
     let mut repos = Vec::new();
     for p in found_paths {
-        let canonical = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let canonical = canonicalize_clean(&p);
         let path_str = canonical.to_string_lossy().to_string();
         let name = canonical
             .file_name()
@@ -193,7 +208,7 @@ pub async fn clone_repo(
     runner
         .run(parent, None, &["clone", "--", url, &dest_str], None)
         .await?;
-    let canonical = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    let canonical = canonicalize_clean(dest_dir);
     Ok(canonical.to_string_lossy().to_string())
 }
 
@@ -276,17 +291,18 @@ pub async fn init_repo(
         }
     }
 
-    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let canonical = canonicalize_clean(path);
     Ok(canonical.to_string_lossy().to_string())
 }
 
 pub async fn get_repo_summary(runner: &GitRunner, repo: &TrackedRepo) -> RepoSummary {
-    let path = Path::new(&repo.path);
+    let clean_path = strip_windows_verbatim_prefix(&repo.path);
+    let path = Path::new(&clean_path);
     if !path.exists() || !path.is_dir() {
         return RepoSummary {
             id: repo.id.clone(),
             name: repo.name.clone(),
-            path: repo.path.clone(),
+            path: clean_path,
             exists: false,
             branch: "—".to_string(),
             is_detached: false,
@@ -322,7 +338,7 @@ pub async fn get_repo_summary(runner: &GitRunner, repo: &TrackedRepo) -> RepoSum
             return RepoSummary {
                 id: repo.id.clone(),
                 name: repo.name.clone(),
-                path: repo.path.clone(),
+                path: clean_path,
                 exists: true,
                 branch: "—".to_string(),
                 is_detached: false,
@@ -375,10 +391,12 @@ pub async fn get_repo_summary(runner: &GitRunner, repo: &TrackedRepo) -> RepoSum
         (None, None, None)
     };
 
+    let merge_state = detect_merge_state(path);
+
     RepoSummary {
         id: repo.id.clone(),
         name: repo.name.clone(),
-        path: repo.path.clone(),
+        path: clean_path,
         exists: true,
         branch: parsed.branch,
         is_detached: parsed.is_detached,
@@ -393,7 +411,7 @@ pub async fn get_repo_summary(runner: &GitRunner, repo: &TrackedRepo) -> RepoSum
         last_commit_message,
         last_commit_author,
         last_commit_time,
-        merge_state: detect_merge_state(path),
+        merge_state,
         error: None,
     }
 }

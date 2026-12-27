@@ -2,10 +2,12 @@ import { useEffect } from 'react';
 import { CommandPalette } from './components/layout/CommandPalette';
 import { RepoTabs } from './components/layout/RepoTabs';
 import { Sidebar } from './components/layout/Sidebar';
+import { TitleBar } from './components/layout/TitleBar';
 import { ToastContainer } from './components/layout/ToastContainer';
 import { TopBar } from './components/layout/TopBar';
 import { AddRepoModal } from './components/modals/AddRepoModal';
 import { ConfirmModal } from './components/modals/ConfirmModal';
+import { EditRepoModal } from './components/modals/EditRepoModal';
 import { SettingsModal } from './components/modals/SettingsModal';
 import { ActivityView } from './components/views/ActivityView';
 import { AnalyticsView } from './components/views/AnalyticsView';
@@ -85,25 +87,29 @@ export function App() {
   };
 
   return (
-    <div className="app-shell">
-      <Sidebar />
-      <div className="main-column">
-        <TopBar />
-        {activeRepoId ? (
-          <>
-            <RepoTabs />
-            <main className="workspace-area">{renderRepoView()}</main>
-          </>
-        ) : (
-          <main className="workspace-area">
-            <DashboardView />
-          </main>
-        )}
-        {settings.visibility.commandLog && <CommandLogDrawer />}
+    <div className="app-root">
+      <TitleBar />
+      <div className="app-shell">
+        <Sidebar />
+        <div className="main-column">
+          <TopBar />
+          {activeRepoId ? (
+            <>
+              <RepoTabs />
+              <main className="workspace-area">{renderRepoView()}</main>
+            </>
+          ) : (
+            <main className="workspace-area">
+              <DashboardView />
+            </main>
+          )}
+          {settings.visibility.commandLog && <CommandLogDrawer />}
+        </div>
       </div>
 
       <CommandPalette />
       <AddRepoModal />
+      <EditRepoModal />
       <SettingsModal />
       <ConfirmModal />
       <ToastContainer />

@@ -19,7 +19,21 @@ impl ConfigStore {
 
     pub fn load(&self) -> AppConfig {
         match fs::read_to_string(&self.path) {
-            Ok(content) => serde_json::from_str::<AppConfig>(&content).unwrap_or_default(),
+            Ok(content) => {
+                let mut cfg = serde_json::from_str::<AppConfig>(&content).unwrap_or_default();
+                let mut migrated = false;
+                for repo in &mut cfg.repos {
+                    let clean = crate::git::operations::strip_windows_verbatim_prefix(&repo.path);
+                    if clean != repo.path {
+                        repo.path = clean;
+                        migrated = true;
+                    }
+                }
+                if migrated {
+                    let _ = self.save(&cfg);
+                }
+                cfg
+            }
             Err(_) => AppConfig::default(),
         }
     }

@@ -1,35 +1,98 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import {
+  ArrowUpDown,
+  Check,
   FolderGit2,
+  GripVertical,
   LayoutGrid,
-  PanelLeftClose,
-  PanelLeftOpen,
+  Pencil,
   Pin,
   Plus,
   Search,
   Settings,
 } from 'lucide-react';
 import { useAppStore } from '../../store/useAppStore';
+import type { RepoSortMode, TrackedRepo } from '../../types/git';
+
+const SORT_OPTIONS: { mode: RepoSortMode; label: string }[] = [
+  { mode: 'custom', label: 'Custom Order (Drag)' },
+  { mode: 'name', label: 'Name (A–Z)' },
+  { mode: 'recent', label: 'Last Commit' },
+  { mode: 'changes', label: 'Most Changes' },
+  { mode: 'behind', label: 'Behind / Ahead' },
+];
 
 export function Sidebar() {
   const {
     repos,
     summaries,
+    settings,
     activeRepoId,
     sidebarCollapsed,
     selectRepo,
-    setSidebarCollapsed,
     openAddRepoModal,
     setSettingsModalOpen,
+    setEditingRepoId,
+    updateSettings,
+    reorderRepos,
   } = useAppStore();
 
   const [query, setQuery] = useState('');
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+  const [sortMenuOpen, setSortMenuOpen] = useState(false);
+  const [dragId, setDragId] = useState<string | null>(null);
+  const [dropTarget, setDropTarget] = useState<{ id: string; pos: 'before' | 'after' } | null>(null);
 
-  const summaryMap = useMemo(() => {
-    const map = new Map(summaries.map((s) => [s.id, s]));
-    return map;
-  }, [summaries]);
+  const sortMenuRef = useRef<HTMLDivElement>(null);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!sortMenuOpen) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (sortMenuRef.current && !sortMenuRef.current.contains(e.target as Node)) {
+        setSortMenuOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', onDocClick);
+    return () => window.removeEventListener('mousedown', onDocClick);
+  }, [sortMenuOpen]);
+
+  const summaryMap = useMemo(() => new Map(summaries.map((s) => [s.id, s])), [summaries]);
+
+  const sortRepos = (list: TrackedRepo[]) => {
+    if (settings.repoSort === 'custom') return list;
+    return [...list].sort((a, b) => {
+      const sa = summaryMap.get(a.id);
+      const sb = summaryMap.get(b.id);
+      switch (settings.repoSort) {
+        case 'name':
+          return a.name.localeCompare(b.name);
+        case 'recent':
+          return (sb?.lastCommitTime ?? 0) - (sa?.lastCommitTime ?? 0);
+        case 'changes': {
+          const ca = (sa?.stagedCount ?? 0) + (sa?.unstagedCount ?? 0) + (sa?.untrackedCount ?? 0) + (sa?.conflictCount ?? 0);
+          const cb = (sb?.stagedCount ?? 0) + (sb?.unstagedCount ?? 0) + (sb?.untrackedCount ?? 0) + (sb?.conflictCount ?? 0);
+          return cb - ca || a.name.localeCompare(b.name);
+        }
+        case 'behind': {
+          const bDiff = (sb?.behind ?? 0) - (sa?.behind ?? 0);
+          if (bDiff !== 0) return bDiff;
+          const aDiff = (sb?.ahead ?? 0) - (sa?.ahead ?? 0);
+          if (aDiff !== 0) return aDiff;
+          return a.name.localeCompare(b.name);
+        }
+        default:
+          return 0;
+      }
+    });
+  };
 
   const filteredRepos = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -44,16 +107,86 @@ export function Sidebar() {
     });
   }, [repos, query, summaryMap]);
 
-  const pinned = filteredRepos.filter((r) => r.pinned);
-  const others = filteredRepos.filter((r) => !r.pinned);
+  const pinned = sortRepos(filteredRepos.filter((r) => r.pinned));
+  const others = sortRepos(filteredRepos.filter((r) => !r.pinned));
+  const canDrag = settings.repoSort === 'custom' && !query.trim() && !sidebarCollapsed;
 
-  const renderRepoItem = (repoId: string) => {
-    const repo = repos.find((r) => r.id === repoId);
-    if (!repo) return null;
+  const handleStartDrag = (
+    e: ReactPointerEvent<HTMLSpanElement>,
+    repoId: string,
+    group: 'pinned' | 'other',
+  ) => {
+    if (!canDrag || e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+
+    dragCleanupRef.current?.();
+    let currentTarget: { id: string; pos: 'before' | 'after' } | null = null;
+    setDragId(repoId);
+    setDropTarget(null);
+
+    const onMove = (ev: PointerEvent) => {
+      const el = document.elementFromPoint(ev.clientX, ev.clientY);
+      const row = el?.closest('[data-repo-id]') as HTMLElement | null;
+      if (!row || row.dataset.repoGroup !== group || row.dataset.repoId === repoId) {
+        currentTarget = null;
+        setDropTarget(null);
+        return;
+      }
+      const rect = row.getBoundingClientRect();
+      const pos: 'before' | 'after' = ev.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+      const targetId = row.dataset.repoId ?? '';
+      if (targetId) {
+        currentTarget = { id: targetId, pos };
+        setDropTarget(currentTarget);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      dragCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
+      const target = currentTarget;
+      setDragId(null);
+      setDropTarget(null);
+      if (!target || target.id === repoId) return;
+
+      const ids = useAppStore.getState().repos.map((r) => r.id);
+      const fromIdx = ids.indexOf(repoId);
+      const toIdx = ids.indexOf(target.id);
+      if (fromIdx === -1 || toIdx === -1) return;
+      ids.splice(fromIdx, 1);
+      const insertBase = ids.indexOf(target.id);
+      const insertAt = target.pos === 'after' ? insertBase + 1 : insertBase;
+      ids.splice(insertAt, 0, repoId);
+      reorderRepos(ids);
+    };
+
+    const onCancel = () => {
+      cleanup();
+      setDragId(null);
+      setDropTarget(null);
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    dragCleanupRef.current = cleanup;
+  };
+
+  const renderRepoItem = (repo: TrackedRepo) => {
     const sum = summaryMap.get(repo.id);
     const dirtyCount = sum ? sum.stagedCount + sum.unstagedCount + sum.untrackedCount : 0;
     const hasConflicts = (sum?.conflictCount ?? 0) > 0;
     const isActive = activeRepoId === repo.id;
+    const isDragging = dragId === repo.id;
+    const isDropBefore = dropTarget?.id === repo.id && dropTarget.pos === 'before';
+    const isDropAfter = dropTarget?.id === repo.id && dropTarget.pos === 'after';
 
     if (sidebarCollapsed) {
       return (
@@ -63,6 +196,10 @@ export function Sidebar() {
           className={`nav-row-btn centered ${isActive ? 'active' : ''}`}
           title={`${repo.name} (${sum?.branch ?? '—'})`}
           onClick={() => selectRepo(repo.id)}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            setEditingRepoId(repo.id);
+          }}
         >
           <span
             className="repo-color-dot"
@@ -72,18 +209,57 @@ export function Sidebar() {
       );
     }
 
+    const group: 'pinned' | 'other' = repo.pinned ? 'pinned' : 'other';
+
     return (
-      <button
+      <div
         key={repo.id}
-        type="button"
-        className={`repo-nav-item ${isActive ? 'active' : ''}`}
+        role="button"
+        tabIndex={0}
+        data-repo-id={repo.id}
+        data-repo-group={group}
+        className={`repo-nav-item ${isActive ? 'active' : ''} ${isDragging ? 'dragging' : ''} ${
+          isDropBefore ? 'drop-before' : ''
+        } ${isDropAfter ? 'drop-after' : ''}`}
         onClick={() => selectRepo(repo.id)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectRepo(repo.id);
+          }
+        }}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          setEditingRepoId(repo.id);
+        }}
       >
+        {canDrag && (
+          <span
+            className="repo-drag-handle"
+            title="Drag to reorder"
+            onPointerDown={(e) => handleStartDrag(e, repo.id, group)}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <GripVertical size={12} />
+          </span>
+        )}
         <span className="repo-color-dot" style={{ background: repo.color }} />
         <div className="repo-nav-meta">
           <div className="repo-nav-top">
             <span className="repo-nav-name">{repo.name}</span>
-            <div className="row" style={{ gap: 4 }}>
+            <div className="row" style={{ gap: 3, flexShrink: 0 }}>
+              <button
+                type="button"
+                className="repo-row-edit-btn"
+                title="Edit repository name & color"
+                aria-label={`Edit ${repo.name}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setEditingRepoId(repo.id);
+                }}
+              >
+                <Pencil size={11} />
+              </button>
               {hasConflicts && <span className="conflict-dot" title="Merge conflicts" />}
               {!hasConflicts && dirtyCount > 0 && (
                 <span className="dirty-dot" title={`${dirtyCount} uncommitted changes`} />
@@ -101,31 +277,13 @@ export function Sidebar() {
             )}
           </div>
         </div>
-      </button>
+      </div>
     );
   };
 
   return (
     <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`}>
-      <div className="sidebar-header">
-        {!sidebarCollapsed && (
-          <div className="brand-mark">
-            <img src="/icon.png" alt="GitGud logo" className="brand-icon" />
-            <span>GitGud</span>
-          </div>
-        )}
-        <button
-          type="button"
-          className="icon-btn"
-          title={sidebarCollapsed ? 'Expand sidebar (⌘B)' : 'Collapse sidebar (⌘B)'}
-          aria-label="Toggle sidebar"
-          onClick={() => setSidebarCollapsed(!sidebarCollapsed)}
-        >
-          {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}
-        </button>
-      </div>
-
-      <div className="sidebar-nav-section">
+      <div className="sidebar-nav-section" style={{ paddingTop: 10 }}>
         <button
           type="button"
           className={`nav-row-btn ${sidebarCollapsed ? 'centered' : ''} ${
@@ -140,14 +298,49 @@ export function Sidebar() {
       </div>
 
       {!sidebarCollapsed && (
-        <div className="sidebar-search">
-          <Search size={13} className="sidebar-search-icon" />
-          <input
-            type="text"
-            placeholder="Filter repositories…"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+        <div className="sidebar-search-row">
+          <div className="sidebar-search">
+            <Search size={13} className="sidebar-search-icon" />
+            <input
+              type="text"
+              placeholder="Filter repositories…"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+          </div>
+          <div className="popover-anchor" ref={sortMenuRef}>
+            <button
+              type="button"
+              className={`icon-btn sidebar-sort-btn ${settings.repoSort !== 'custom' ? 'active' : ''}`}
+              title={`Sort repositories (${SORT_OPTIONS.find((o) => o.mode === settings.repoSort)?.label ?? 'Custom'})`}
+              aria-label="Sort repositories"
+              onClick={() => setSortMenuOpen((v) => !v)}
+            >
+              <ArrowUpDown size={13} />
+            </button>
+            {sortMenuOpen && (
+              <div className="popover-panel" style={{ minWidth: 195, right: 0 }}>
+                <div className="popover-header">Sort Repositories</div>
+                <div className="popover-body" style={{ padding: 5, gap: 2 }}>
+                  {SORT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.mode}
+                      type="button"
+                      className={`nav-row-btn ${settings.repoSort === opt.mode ? 'active' : ''}`}
+                      style={{ height: 28, fontSize: 12, justifyContent: 'space-between' }}
+                      onClick={() => {
+                        updateSettings({ repoSort: opt.mode });
+                        setSortMenuOpen(false);
+                      }}
+                    >
+                      <span>{opt.label}</span>
+                      {settings.repoSort === opt.mode && <Check size={12} />}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
         </div>
       )}
 
@@ -160,7 +353,7 @@ export function Sidebar() {
                 <span className="tabular">{pinned.length}</span>
               </div>
             )}
-            {pinned.map((r) => renderRepoItem(r.id))}
+            {pinned.map((r) => renderRepoItem(r))}
           </>
         )}
 
@@ -172,7 +365,7 @@ export function Sidebar() {
                 <span className="tabular">{others.length}</span>
               </div>
             )}
-            {others.map((r) => renderRepoItem(r.id))}
+            {others.map((r) => renderRepoItem(r))}
           </>
         )}
 

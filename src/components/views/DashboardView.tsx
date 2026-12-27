@@ -6,6 +6,7 @@ import {
   FolderGit2,
   LayoutGrid,
   List,
+  Pencil,
   Pin,
   Plus,
   RefreshCw,
@@ -19,7 +20,7 @@ import { useAppStore } from '../../store/useAppStore';
 import { HeatmapGrid } from './HeatmapGrid';
 
 type FilterKind = 'all' | 'dirty' | 'ahead' | 'behind' | 'conflicts';
-type SortKind = 'pinned' | 'recent' | 'name' | 'changes';
+type SortKind = 'pinned' | 'custom' | 'recent' | 'name' | 'changes' | 'behind';
 
 export function DashboardView() {
   const {
@@ -33,6 +34,7 @@ export function DashboardView() {
     cancelBusyAction,
     refreshSummaries,
     openAddRepoModal,
+    setEditingRepoId,
     togglePin,
     removeRepo,
     askConfirm,
@@ -49,6 +51,7 @@ export function DashboardView() {
   const vis = settings.visibility;
 
   const repoMeta = useMemo(() => new Map(repos.map((r) => [r.id, r])), [repos]);
+  const repoOrder = useMemo(() => new Map(repos.map((r, i) => [r.id, i])), [repos]);
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -65,19 +68,27 @@ export function DashboardView() {
     });
 
     return filtered.sort((a, b) => {
+      if (sort === 'custom') {
+        return (repoOrder.get(a.id) ?? 9999) - (repoOrder.get(b.id) ?? 9999);
+      }
       if (sort === 'pinned') {
         const pa = repoMeta.get(a.id)?.pinned ? 1 : 0;
         const pb = repoMeta.get(b.id)?.pinned ? 1 : 0;
         if (pa !== pb) return pb - pa;
-        return (b.lastCommitTime ?? 0) - (a.lastCommitTime ?? 0);
+        return (repoOrder.get(a.id) ?? 9999) - (repoOrder.get(b.id) ?? 9999);
       }
       if (sort === 'recent') return (b.lastCommitTime ?? 0) - (a.lastCommitTime ?? 0);
       if (sort === 'name') return a.name.localeCompare(b.name);
+      if (sort === 'behind') {
+        if (b.behind !== a.behind) return b.behind - a.behind;
+        if (b.ahead !== a.ahead) return b.ahead - a.ahead;
+        return a.name.localeCompare(b.name);
+      }
       const ca = a.stagedCount + a.unstagedCount + a.untrackedCount + a.conflictCount;
       const cb = b.stagedCount + b.unstagedCount + b.untrackedCount + b.conflictCount;
       return cb - ca;
     });
-  }, [summaries, query, filter, sort, repoMeta]);
+  }, [summaries, query, filter, sort, repoMeta, repoOrder]);
 
   const runQuick = async (repoId: string, label: string, fn: () => Promise<unknown>) => {
     setBusyRepo(`${repoId}:${label}`);
@@ -216,10 +227,12 @@ export function DashboardView() {
               onChange={(e) => setSort(e.target.value as SortKind)}
               aria-label="Sort repositories"
             >
-              <option value="pinned">Sort: Pinned &amp; Recent</option>
+              <option value="pinned">Sort: Pinned &amp; Custom</option>
+              <option value="custom">Sort: Custom Order</option>
               <option value="recent">Sort: Last Commit</option>
               <option value="name">Sort: Name</option>
               <option value="changes">Sort: Most Changes</option>
+              <option value="behind">Sort: Behind / Ahead</option>
             </select>
             <div className="segmented">
               <button
@@ -262,6 +275,16 @@ export function DashboardView() {
                       )}
                     </div>
                     <div className="row" style={{ gap: 2 }}>
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        style={{ width: 24, height: 24 }}
+                        title="Edit repository name & color"
+                        aria-label={`Edit ${s.name}`}
+                        onClick={() => setEditingRepoId(s.id)}
+                      >
+                        <Pencil size={12} />
+                      </button>
                       <button
                         type="button"
                         className={`icon-btn ${meta?.pinned ? 'active' : ''}`}
@@ -421,9 +444,21 @@ export function DashboardView() {
                       </td>
                       <td className="muted tabular">{formatRelativeTime(s.lastCommitTime)}</td>
                       <td style={{ textAlign: 'right' }}>
-                        <button type="button" className="btn btn-sm" onClick={() => selectRepo(s.id)}>
-                          Open
-                        </button>
+                        <div className="row" style={{ gap: 4, justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="icon-btn"
+                            style={{ width: 24, height: 24 }}
+                            title="Edit repository name & color"
+                            aria-label={`Edit ${s.name}`}
+                            onClick={() => setEditingRepoId(s.id)}
+                          >
+                            <Pencil size={12} />
+                          </button>
+                          <button type="button" className="btn btn-sm" onClick={() => selectRepo(s.id)}>
+                            Open
+                          </button>
+                        </div>
                       </td>
                     </tr>
                   );

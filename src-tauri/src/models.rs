@@ -352,6 +352,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_repo_sort() -> String {
+    "custom".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct IdentityProfile {
@@ -382,6 +386,8 @@ pub struct AppSettings {
     pub ssh_agent_socket: String,
     #[serde(default)]
     pub identity_profiles: Vec<IdentityProfile>,
+    #[serde(default = "default_repo_sort")]
+    pub repo_sort: String,
 }
 
 impl Default for AppSettings {
@@ -399,6 +405,7 @@ impl Default for AppSettings {
             ssh_accept_new_hosts: true,
             ssh_agent_socket: String::new(),
             identity_profiles: Vec::new(),
+            repo_sort: default_repo_sort(),
         }
     }
 }

@@ -68,12 +68,156 @@ a:hover {
 }
 
 /* App Shell */
-.app-shell {
+.app-root {
   display: flex;
+  flex-direction: column;
   width: 100%;
   height: 100%;
+  overflow: hidden;
   background: var(--bg-canvas);
   color: var(--text-primary);
+}
+
+.app-shell {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+}
+
+/* Custom Cross-Platform Title Bar */
+.titlebar {
+  height: var(--titlebar-height);
+  min-height: var(--titlebar-height);
+  padding: 0 0 0 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  user-select: none;
+  flex-shrink: 0;
+  position: relative;
+  z-index: 40;
+}
+
+.titlebar.macos {
+  padding-right: 10px;
+}
+
+.titlebar-left,
+.titlebar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  height: 100%;
+}
+
+.titlebar-left {
+  flex: 1;
+}
+
+.titlebar-right {
+  flex: 1;
+  justify-content: flex-end;
+}
+
+.titlebar-macos-spacer {
+  width: 72px;
+  flex-shrink: 0;
+}
+
+.titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+  margin-right: 4px;
+}
+
+.titlebar-brand-icon {
+  width: 18px;
+  height: 18px;
+  border-radius: 4px;
+  flex-shrink: 0;
+  object-fit: cover;
+}
+
+.titlebar-icon-btn {
+  width: 26px;
+  height: 26px;
+}
+
+.titlebar-update-btn {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
+.titlebar-center {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  max-width: 460px;
+}
+
+.titlebar-center-btn {
+  height: 24px;
+  max-width: 100%;
+  padding: 0 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.titlebar-center-btn:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.titlebar-win-controls {
+  display: flex;
+  align-items: stretch;
+  height: 100%;
+  margin-left: 4px;
+}
+
+.titlebar-win-btn {
+  width: 42px;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+
+.titlebar-win-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.titlebar-win-btn.close:hover {
+  background: #e81123;
+  color: #ffffff;
 }
 
 .main-column {
@@ -1745,3 +1889,232 @@ a:hover {
   background: var(--bg-elevated);
   color: var(--text-muted);
 }
+
+/* Sidebar search + sort row */
+.sidebar-search-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 4px 8px 8px;
+}
+
+.sidebar-search-row .sidebar-search {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.sidebar-sort-btn {
+  width: 30px;
+  height: 30px;
+  position: relative;
+  flex-shrink: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  border-radius: var(--radius-sm);
+}
+
+.sidebar-sort-btn.active {
+  border-color: var(--accent);
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+/* Drag-and-drop & hover edit on sidebar repo items */
+.repo-nav-item {
+  position: relative;
+  outline: none;
+}
+
+.repo-nav-item:focus-visible {
+  border-color: var(--accent);
+}
+
+.repo-nav-item.dragging {
+  opacity: 0.45;
+  background: var(--bg-hover);
+}
+
+.repo-nav-item.drop-before::before,
+.repo-nav-item.drop-after::after {
+  content: '';
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  height: 2px;
+  border-radius: 999px;
+  background: var(--accent);
+  pointer-events: none;
+}
+
+.repo-nav-item.drop-before::before {
+  top: -2px;
+}
+
+.repo-nav-item.drop-after::after {
+  bottom: -2px;
+}
+
+.repo-drag-handle {
+  width: 12px;
+  height: 16px;
+  margin-left: -5px;
+  margin-right: -3px;
+  margin-top: 1px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-muted);
+  opacity: 0;
+  cursor: grab;
+  flex-shrink: 0;
+  transition: opacity 110ms ease, color 110ms ease;
+  touch-action: none;
+}
+
+.repo-nav-item:hover .repo-drag-handle,
+.repo-nav-item.dragging .repo-drag-handle {
+  opacity: 0.7;
+}
+
+.repo-drag-handle:hover {
+  opacity: 1 !important;
+  color: var(--text-primary);
+}
+
+.repo-row-edit-btn {
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  flex-shrink: 0;
+}
+
+.repo-nav-item:hover .repo-row-edit-btn,
+.repo-nav-item:focus-within .repo-row-edit-btn {
+  display: inline-flex;
+}
+
+.repo-row-edit-btn:hover {
+  background: var(--bg-active);
+  color: var(--text-primary);
+}
+
+/* Color swatch picker in EditRepoModal */
+.color-swatch-grid {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.color-swatch {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  padding: 0;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  transition: transform 110ms ease, box-shadow 110ms ease;
+}
+
+.color-swatch:hover {
+  transform: scale(1.08);
+}
+
+.color-swatch.active {
+  box-shadow: 0 0 0 2px var(--bg-surface), 0 0 0 4px var(--text-primary);
+}
+
+.color-picker-native {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid var(--border-default);
+  border-radius: 50%;
+  background: transparent;
+  cursor: pointer;
+  overflow: hidden;
+}
+
+/* Minimalist Identity Popover profile rows */
+.profile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.profile-list-item {
+  width: 100%;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+
+.profile-list-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.profile-list-item.active {
+  background: var(--accent-soft);
+  border-color: rgba(59, 130, 246, 0.25);
+}
+
+.profile-list-radio {
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: var(--accent-text);
+}
+
+.profile-list-item.active .profile-list-radio {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.link-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  padding: 2px 4px;
+  border-radius: var(--radius-xs);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.link-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.link-btn.accent {
+  color: var(--accent-text);
+}
+

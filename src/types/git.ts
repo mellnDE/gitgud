@@ -248,6 +248,7 @@ export interface ModuleVisibility {
 
 export type ThemeMode = 'dark' | 'light' | 'system';
 export type LayoutPreset = 'minimal' | 'standard' | 'power' | 'custom';
+export type RepoSortMode = 'custom' | 'name' | 'recent' | 'changes' | 'behind';
 export type RepoTab =
   | 'changes'
   | 'graph'
@@ -278,6 +279,7 @@ export interface AppSettings {
   sshAcceptNewHosts: boolean;
   sshAgentSocket: string;
   identityProfiles: IdentityProfile[];
+  repoSort: RepoSortMode;
 }
 
 export interface AppConfig {

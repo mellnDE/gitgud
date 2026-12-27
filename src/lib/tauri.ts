@@ -32,6 +32,16 @@ export function isTauri(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
+export type AppPlatform = 'macos' | 'windows' | 'linux';
+
+export function detectPlatform(): AppPlatform {
+  if (typeof navigator === 'undefined') return 'linux';
+  const ua = `${navigator.platform ?? ''} ${navigator.userAgent ?? ''}`.toLowerCase();
+  if (ua.includes('mac')) return 'macos';
+  if (ua.includes('win')) return 'windows';
+  return 'linux';
+}
+
 async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
   if (isTauri()) {
     return invoke<T>(cmd, args);
@@ -95,6 +105,9 @@ export const api = {
   togglePinRepo: (repoId: string) => call<TrackedRepo>('toggle_pin_repo', { repoId }),
   renameTrackedRepo: (repoId: string, newName: string) =>
     call<TrackedRepo>('rename_tracked_repo', { repoId, newName }),
+  updateTrackedRepo: (repoId: string, name?: string, color?: string) =>
+    call<TrackedRepo>('update_tracked_repo', { repoId, name, color }),
+  reorderRepos: (repoIds: string[]) => call<TrackedRepo[]>('reorder_repos', { repoIds }),
   scanDirectory: (rootPath: string, maxDepth = 3) =>
     call<DiscoveredRepo[]>('scan_directory', { rootPath, maxDepth }),
   cloneRepository: (url: string, destPath: string, customName?: string) =>

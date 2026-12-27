@@ -485,6 +485,7 @@ fn test_parse_remote_endpoint_and_identity_helpers() {
     assert_eq!(parsed.ssh_agent_socket, "");
     assert!(!parsed.auto_fetch_ssh);
     assert!(parsed.identity_profiles.is_empty());
+    assert_eq!(parsed.repo_sort, "custom");
 }
 
 #[test]
@@ -860,5 +861,21 @@ async fn test_runner_network_timeout_and_cancel() {
     assert!(
         err.to_string().contains("Cancelled:"),
         "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn test_strip_windows_verbatim_prefix() {
+    assert_eq!(
+        operations::strip_windows_verbatim_prefix(r"\\?\D:\Program Files\Godot\froggy"),
+        r"D:\Program Files\Godot\froggy"
+    );
+    assert_eq!(
+        operations::strip_windows_verbatim_prefix(r"\\?\UNC\nas\repos\froggy"),
+        r"\\nas\repos\froggy"
+    );
+    assert_eq!(
+        operations::strip_windows_verbatim_prefix("/Users/dev/projects/gitgud"),
+        "/Users/dev/projects/gitgud"
     );
 }

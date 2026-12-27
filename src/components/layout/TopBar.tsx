@@ -6,13 +6,9 @@ import {
   Code2,
   FolderOpen,
   GitBranch,
-  Monitor,
-  Moon,
+  Pencil,
   RefreshCw,
-  Search,
   SlidersHorizontal,
-  Sparkles,
-  Sun,
   Terminal,
   TerminalSquare,
   X,
@@ -33,11 +29,8 @@ export function TopBar() {
     busyAction,
     fetchingAll,
     consoleOpen,
-    updateInfo,
     setConsoleOpen,
-    setCommandPaletteOpen,
-    setSettingsModalOpen,
-    cycleTheme,
+    setEditingRepoId,
     fetchAll,
     cancelBusyAction,
     runRepoAction,
@@ -63,8 +56,6 @@ export function TopBar() {
       .catch(() => {});
   }, [branchMenuOpen, activeRepoId]);
 
-  const ThemeIcon = settings.theme === 'dark' ? Moon : settings.theme === 'light' ? Sun : Monitor;
-
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -72,6 +63,16 @@ export function TopBar() {
           <>
             <span className="repo-color-dot" style={{ background: activeRepo.color, marginTop: 0 }} />
             <span className="topbar-title">{activeRepo.name}</span>
+            <button
+              type="button"
+              className="icon-btn"
+              style={{ width: 24, height: 24 }}
+              title="Edit repository name & color"
+              aria-label="Edit repository"
+              onClick={() => setEditingRepoId(activeRepo.id)}
+            >
+              <Pencil size={12} />
+            </button>
             <div className="topbar-divider" />
 
             <div className="popover-anchor">
@@ -238,28 +239,6 @@ export function TopBar() {
       </div>
 
       <div className="topbar-right">
-        {updateInfo?.hasUpdate && (
-          <button
-            type="button"
-            className="btn btn-sm btn-success"
-            onClick={() => setSettingsModalOpen(true)}
-            title="Open Settings to install update"
-          >
-            <Sparkles size={12} />
-            <span>v{updateInfo.latestVersion}</span>
-          </button>
-        )}
-
-        <button
-          type="button"
-          className="btn btn-sm btn-ghost"
-          onClick={() => setCommandPaletteOpen(true)}
-          title="Command Palette (⌘K)"
-        >
-          <Search size={13} />
-          <span className="kbd">⌘K</span>
-        </button>
-
         <div className="popover-anchor">
           <button
             type="button"
@@ -283,16 +262,6 @@ export function TopBar() {
             <TerminalSquare size={15} />
           </button>
         )}
-
-        <button
-          type="button"
-          className="icon-btn"
-          title={`Theme: ${settings.theme} (click to cycle)`}
-          aria-label="Toggle theme"
-          onClick={cycleTheme}
-        >
-          <ThemeIcon size={15} />
-        </button>
       </div>
     </header>
   );

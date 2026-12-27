@@ -1,5 +1,4 @@
 use std::collections::{HashSet, VecDeque};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -100,11 +99,15 @@ pub async fn add_repo(
 ) -> Result<TrackedRepo, AppError> {
     let runner = state.runner().await;
     let top = operations::validate_repo(&runner, std::path::Path::new(&path)).await?;
-    let canonical = fs::canonicalize(&top).unwrap_or_else(|_| PathBuf::from(&top));
+    let canonical = operations::canonicalize_clean(std::path::Path::new(&top));
     let path_str = canonical.to_string_lossy().to_string();
 
     let mut cfg = state.config.write().await;
-    if let Some(existing) = cfg.repos.iter().find(|r| r.path == path_str) {
+    if let Some(existing) = cfg
+        .repos
+        .iter()
+        .find(|r| operations::strip_windows_verbatim_prefix(&r.path) == path_str)
+    {
         return Ok(existing.clone());
     }
 
@@ -178,6 +181,78 @@ pub async fn rename_tracked_repo(
     let cloned = repo.clone();
     state.store.save(&cfg)?;
     Ok(cloned)
+}
+
+#[tauri::command]
+pub async fn update_tracked_repo(
+    state: State<'_, AppState>,
+    repo_id: String,
+    name: Option<String>,
+    color: Option<String>,
+) -> Result<TrackedRepo, AppError> {
+    let clean_name = match name {
+        Some(n) => {
+            let trimmed = n.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(AppError::InvalidInput("Name cannot be empty".to_string()));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+    let clean_color = match color {
+        Some(c) => {
+            let trimmed = c.trim().to_string();
+            let valid_hex = trimmed.starts_with('#')
+                && (trimmed.len() == 4 || trimmed.len() == 7)
+                && trimmed[1..].bytes().all(|b| b.is_ascii_hexdigit());
+            if !valid_hex {
+                return Err(AppError::InvalidInput(
+                    "Color must be a hex value like #3b82f6".to_string(),
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
+
+    let mut cfg = state.config.write().await;
+    let repo = cfg
+        .repos
+        .iter_mut()
+        .find(|r| r.id == repo_id)
+        .ok_or(AppError::RepoNotFound(repo_id))?;
+    if let Some(n) = clean_name {
+        repo.name = n;
+    }
+    if let Some(c) = clean_color {
+        repo.color = c;
+    }
+    let cloned = repo.clone();
+    state.store.save(&cfg)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+pub async fn reorder_repos(
+    state: State<'_, AppState>,
+    repo_ids: Vec<String>,
+) -> Result<Vec<TrackedRepo>, AppError> {
+    let mut cfg = state.config.write().await;
+    let mut remaining: std::collections::HashMap<String, TrackedRepo> =
+        cfg.repos.drain(..).map(|r| (r.id.clone(), r)).collect();
+    let mut ordered = Vec::with_capacity(remaining.len());
+    for id in repo_ids {
+        if let Some(repo) = remaining.remove(&id) {
+            ordered.push(repo);
+        }
+    }
+    for (_, repo) in remaining {
+        ordered.push(repo);
+    }
+    cfg.repos = ordered;
+    state.store.save(&cfg)?;
+    Ok(cfg.repos.clone())
 }
 
 #[tauri::command]
