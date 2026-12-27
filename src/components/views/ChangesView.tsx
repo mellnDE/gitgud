@@ -23,6 +23,7 @@ export function ChangesView() {
     activeRepoId,
     workingTree,
     repoIdentity,
+    settings,
     refreshNonce,
     runRepoAction,
     askConfirm,
@@ -399,24 +400,61 @@ export function ChangesView() {
               Amend last commit
             </label>
           </div>
-          {repoIdentity && (
-            <div
-              className="row-between"
-              style={{
-                fontSize: 11,
-                color: repoIdentity.warnings.length > 0 ? 'var(--warning-text)' : 'var(--text-muted)',
-                gap: 6,
-              }}
-              title={repoIdentity.warnings.join('\n') || 'Author written into new commits'}
-            >
-              <span className="truncate mono">
-                {repoIdentity.userName ?? 'No name'} &lt;{repoIdentity.userEmail ?? 'no email'}&gt;
-              </span>
-              <span className={`badge ${repoIdentity.warnings.length > 0 ? 'badge-behind' : 'badge-neutral'}`} style={{ fontSize: 9.5 }}>
-                {repoIdentity.userEmailScope ?? 'unset'}
-              </span>
-            </div>
-          )}
+          {repoIdentity && (() => {
+            const matchedProf =
+              repoIdentity.matchedProfileMismatch && repoIdentity.matchedProfileId
+                ? settings.identityProfiles.find((p) => p.id === repoIdentity.matchedProfileId)
+                : undefined;
+            return (
+              <div
+                className="row-between"
+                style={{
+                  fontSize: 11,
+                  color:
+                    repoIdentity.warnings.length > 0 || matchedProf
+                      ? 'var(--warning-text)'
+                      : 'var(--text-muted)',
+                  gap: 6,
+                }}
+                title={repoIdentity.warnings.join('\n') || 'Author written into new commits'}
+              >
+                <span className="truncate mono">
+                  {repoIdentity.userName ?? 'No name'} &lt;{repoIdentity.userEmail ?? 'no email'}&gt;
+                </span>
+                <div className="row" style={{ gap: 4, flexShrink: 0 }}>
+                  {matchedProf && activeRepo && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      style={{ height: 20, padding: '0 6px', fontSize: 10 }}
+                      onClick={async () => {
+                        try {
+                          const updated = await api.setRepoIdentity(
+                            activeRepo.id,
+                            matchedProf.userName,
+                            matchedProf.userEmail,
+                            'local',
+                          );
+                          useAppStore.setState({ repoIdentity: updated });
+                          pushToast('success', `Switched commit author to ${matchedProf.label}`);
+                        } catch (err) {
+                          pushToast('error', String(err));
+                        }
+                      }}
+                    >
+                      Switch → {matchedProf.label}
+                    </button>
+                  )}
+                  <span
+                    className={`badge ${repoIdentity.warnings.length > 0 || matchedProf ? 'badge-behind' : 'badge-neutral'}`}
+                    style={{ fontSize: 9.5 }}
+                  >
+                    {repoIdentity.userEmailScope ?? 'unset'}
+                  </span>
+                </div>
+              </div>
+            );
+          })()}
           <div className="row" style={{ gap: 6 }}>
             <button
               type="button"

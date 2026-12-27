@@ -12,7 +12,8 @@ import { useAppStore } from '../../store/useAppStore';
 import type { SshTestResult } from '../../types/git';
 
 export function IdentityPopover() {
-  const { activeRepoId, repoIdentity, refreshIdentity, pushToast } = useAppStore();
+  const { activeRepoId, repoIdentity, settings, updateSettings, refreshIdentity, pushToast } =
+    useAppStore();
   const [open, setOpen] = useState(false);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
@@ -50,7 +51,8 @@ export function IdentityPopover() {
   if (!activeRepoId) return null;
 
   const transport = repoIdentity?.transport ?? 'none';
-  const hasWarnings = (repoIdentity?.warnings.length ?? 0) > 0;
+  const hasWarnings =
+    (repoIdentity?.warnings.length ?? 0) > 0 || Boolean(repoIdentity?.matchedProfileMismatch);
   const triggerLabel =
     transport === 'https' || transport === 'http'
       ? repoIdentity?.pushAccount
@@ -60,25 +62,96 @@ export function IdentityPopover() {
         ? `SSH · ${sshResult?.accountName ?? repoIdentity?.remoteHost ?? 'remote'}`
         : repoIdentity?.userName ?? 'Identity';
 
-  const handleSave = async (useEmptyLocalReset = false) => {
+  const handleSave = async (
+    useEmptyLocalReset = false,
+    override?: { name: string; email: string; scope: 'local' | 'global'; msg?: string },
+  ) => {
     if (!activeRepoId) return;
     setSaving(true);
     try {
-      const targetName = useEmptyLocalReset ? '' : name;
-      const targetEmail = useEmptyLocalReset ? '' : email;
-      const targetScope = useEmptyLocalReset ? 'local' : scope;
+      const targetName = override ? override.name : useEmptyLocalReset ? '' : name;
+      const targetEmail = override ? override.email : useEmptyLocalReset ? '' : email;
+      const targetScope = override ? override.scope : useEmptyLocalReset ? 'local' : scope;
       const updated = await api.setRepoIdentity(activeRepoId, targetName, targetEmail, targetScope);
       useAppStore.setState({ repoIdentity: updated });
+      setName(updated.userName ?? '');
+      setEmail(updated.userEmail ?? '');
       pushToast(
         'success',
-        useEmptyLocalReset
-          ? 'Cleared local override (using global identity)'
-          : `Saved ${targetScope} commit identity`,
+        override?.msg ??
+          (useEmptyLocalReset
+            ? 'Cleared local override (using global identity)'
+            : `Saved ${targetScope} commit identity`),
       );
     } catch (err) {
       pushToast('error', String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleSaveAndBindProfile = async () => {
+    const trimmedName = name.trim();
+    const trimmedEmail = email.trim();
+    if (!trimmedName || !trimmedEmail) {
+      pushToast('error', 'Enter both name and email before saving a profile');
+      return;
+    }
+    const host = repoIdentity?.remoteHost?.trim().toLowerCase();
+    const existing = settings.identityProfiles.find(
+      (p) => p.userEmail.toLowerCase() === trimmedEmail.toLowerCase(),
+    );
+    const label = host
+      ? host === 'github.com'
+        ? `GitHub (${trimmedName})`
+        : `${host} (${trimmedName})`
+      : trimmedName;
+    const nextProfiles = existing
+      ? settings.identityProfiles.map((p) => {
+          if (p.id !== existing.id) return p;
+          const hosts =
+            host && !p.matchHosts.some((h) => h.toLowerCase() === host)
+              ? [...p.matchHosts, host]
+              : p.matchHosts;
+          return { ...p, userName: trimmedName, userEmail: trimmedEmail, matchHosts: hosts };
+        })
+      : [
+          ...settings.identityProfiles,
+          {
+            id: `prof-${Date.now()}`,
+            label,
+            userName: trimmedName,
+            userEmail: trimmedEmail,
+            matchHosts: host ? [host] : [],
+          },
+        ];
+
+    await handleSave(false, {
+      name: trimmedName,
+      email: trimmedEmail,
+      scope: 'local',
+      msg: host
+        ? `Saved local identity & bound profile to ${host}`
+        : `Saved local identity & profile "${label}"`,
+    });
+    await updateSettings({ identityProfiles: nextProfiles });
+  };
+
+  const handleUseSshForCommits = async () => {
+    if (!sshResult?.accountName) return;
+    const nextName = sshResult.suggestedName ?? sshResult.accountName;
+    const nextEmail = sshResult.suggestedEmail ?? email.trim();
+    setName(nextName);
+    if (sshResult.suggestedEmail) {
+      setEmail(sshResult.suggestedEmail);
+      await handleSave(false, {
+        name: nextName,
+        email: nextEmail,
+        scope: 'local',
+        msg: `Applied ${sshResult.accountName} commit identity (click Save & Bind to remember for ${sshResult.host})`,
+      });
+    } else {
+      pushToast('info', `Prefilled name "${nextName}" — enter your ${sshResult.host} email and click Save`);
     }
   };
 
@@ -106,6 +179,11 @@ export function IdentityPopover() {
 
   const hasLocalOverride =
     repoIdentity?.userNameScope === 'local' || repoIdentity?.userEmailScope === 'local';
+
+  const matchedProfile =
+    repoIdentity?.matchedProfileMismatch && repoIdentity.matchedProfileId
+      ? settings.identityProfiles.find((p) => p.id === repoIdentity.matchedProfileId)
+      : undefined;
 
   return (
     <div className="popover-anchor">
@@ -136,7 +214,7 @@ export function IdentityPopover() {
       </button>
 
       {open && (
-        <div ref={ref} className="popover-panel" style={{ width: 340 }}>
+        <div ref={ref} className="popover-panel" style={{ width: 356 }}>
           <div className="popover-header">
             <span className="row" style={{ gap: 6 }}>
               <ShieldCheck size={13} />
@@ -229,23 +307,36 @@ export function IdentityPopover() {
                             background: sshResult.authenticated ? 'var(--success-soft)' : 'var(--danger-soft)',
                             color: sshResult.authenticated ? 'var(--success-text)' : 'var(--danger-text)',
                             display: 'flex',
+                            flexDirection: 'column',
                             gap: 6,
-                            alignItems: 'flex-start',
                           }}
                         >
-                          {sshResult.authenticated ? (
-                            <CheckCircle2 size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                          ) : (
-                            <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
-                          )}
-                          <span style={{ wordBreak: 'break-word' }}>
-                            {sshResult.authenticated && sshResult.accountName
-                              ? `Authenticated as ${sshResult.accountName}`
-                              : sshResult.message}
-                            {sshResult.authenticated && sshResult.agentUsed && (
-                              <span style={{ opacity: 0.85 }}> · via {sshResult.agentUsed}</span>
+                          <div className="row" style={{ gap: 6, alignItems: 'flex-start' }}>
+                            {sshResult.authenticated ? (
+                              <CheckCircle2 size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                            ) : (
+                              <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
                             )}
-                          </span>
+                            <span style={{ wordBreak: 'break-word' }}>
+                              {sshResult.authenticated && sshResult.accountName
+                                ? `Authenticated as ${sshResult.accountName}`
+                                : sshResult.message}
+                              {sshResult.authenticated && sshResult.agentUsed && (
+                                <span style={{ opacity: 0.85 }}> · via {sshResult.agentUsed}</span>
+                              )}
+                            </span>
+                          </div>
+                          {sshResult.authenticated && sshResult.accountName && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-success"
+                              style={{ alignSelf: 'flex-start', height: 24, fontSize: 11 }}
+                              disabled={saving}
+                              onClick={handleUseSshForCommits}
+                            >
+                              Use {sshResult.accountName} for Commits
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
@@ -258,8 +349,46 @@ export function IdentityPopover() {
               )}
             </div>
 
+            {/* Host-Profile Mismatch Banner */}
+            {matchedProfile && (
+              <div
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 'var(--radius-sm)',
+                  background: 'var(--warning-soft)',
+                  color: 'var(--warning-text)',
+                  fontSize: 11.5,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <span>
+                  Host <strong className="mono">{repoIdentity?.remoteHost}</strong> matches profile{' '}
+                  <strong>{matchedProfile.label}</strong>
+                </span>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  style={{ height: 24, fontSize: 11, flexShrink: 0 }}
+                  disabled={saving}
+                  onClick={() =>
+                    handleSave(false, {
+                      name: matchedProfile.userName,
+                      email: matchedProfile.userEmail,
+                      scope: 'local',
+                      msg: `Switched commit author to ${matchedProfile.label}`,
+                    })
+                  }
+                >
+                  Switch Now
+                </button>
+              </div>
+            )}
+
             {/* Warnings */}
-            {hasWarnings && (
+            {(repoIdentity?.warnings.length ?? 0) > 0 && (
               <div
                 style={{
                   padding: '8px 10px',
@@ -289,6 +418,47 @@ export function IdentityPopover() {
                   {repoIdentity?.userEmailScope ?? 'unset'}
                 </span>
               </div>
+
+              {settings.identityProfiles.length > 0 && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
+                  {settings.identityProfiles.map((p) => {
+                    const active =
+                      repoIdentity?.userEmail?.toLowerCase() === p.userEmail.toLowerCase();
+                    return (
+                      <button
+                        key={p.id}
+                        type="button"
+                        className={`btn btn-sm ${active ? 'btn-primary' : ''}`}
+                        style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                        disabled={saving}
+                        title={`${p.userName} <${p.userEmail}>`}
+                        onClick={() =>
+                          handleSave(false, {
+                            name: p.userName,
+                            email: p.userEmail,
+                            scope: 'local',
+                            msg: `Switched commit author to ${p.label}`,
+                          })
+                        }
+                      >
+                        {p.label}
+                      </button>
+                    );
+                  })}
+                  {hasLocalOverride && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      style={{ height: 24, fontSize: 11, padding: '0 8px' }}
+                      disabled={saving}
+                      onClick={() => handleSave(true)}
+                    >
+                      Global
+                    </button>
+                  )}
+                </div>
+              )}
+
               <label className="field-label">
                 Name
                 <input
@@ -327,7 +497,7 @@ export function IdentityPopover() {
                   Global
                 </button>
               </div>
-              <div className="row" style={{ gap: 6 }}>
+              <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
                 <button
                   type="button"
                   className="btn btn-sm btn-primary"
@@ -337,16 +507,19 @@ export function IdentityPopover() {
                 >
                   {saving ? 'Saving…' : 'Save Identity'}
                 </button>
-                {hasLocalOverride && (
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={saving}
-                    onClick={() => handleSave(true)}
-                  >
-                    Use Global
-                  </button>
-                )}
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={saving || !name.trim() || !email.trim()}
+                  onClick={handleSaveAndBindProfile}
+                  title={
+                    repoIdentity?.remoteHost
+                      ? `Save locally and auto-use for ${repoIdentity.remoteHost}`
+                      : 'Save locally and add to quick-switch profiles'
+                  }
+                >
+                  {repoIdentity?.remoteHost ? `Bind to ${repoIdentity.remoteHost}` : 'Save as Profile'}
+                </button>
               </div>
             </div>
           </div>

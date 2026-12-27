@@ -70,13 +70,45 @@ let mockConfig: AppConfig = {
     visibility: { ...PRESET_VISIBILITY.standard },
     autoFetchEnabled: true,
     autoFetchIntervalMinutes: 5,
+    autoFetchSsh: false,
     preferredEditor: 'code',
     gitBinaryPath: 'git',
     checkUpdates: true,
     sshAcceptNewHosts: true,
     sshAgentSocket: '',
+    identityProfiles: [
+      {
+        id: 'prof-github',
+        label: 'GitHub (mellnDE)',
+        userName: 'mellnDE',
+        userEmail: 'dev@mellnde.dev',
+        matchHosts: ['github.com'],
+      },
+      {
+        id: 'prof-work',
+        label: 'Local Work',
+        userName: 'Alex Dev',
+        userEmail: 'alex@workstation.local',
+        matchHosts: ['git.company.example'],
+      },
+    ],
   },
 };
+
+function syncMockIdentityProfile(cur: RepoIdentity): void {
+  const host = cur.remoteHost?.trim().toLowerCase() ?? '';
+  const matched = host
+    ? mockConfig.settings.identityProfiles.find((p) =>
+        p.matchHosts.some((h) => h.trim().toLowerCase() === host),
+      )
+    : undefined;
+  cur.matchedProfileId = matched?.id ?? null;
+  cur.matchedProfileLabel = matched?.label ?? null;
+  cur.matchedProfileMismatch = matched
+    ? (cur.userEmail ?? '').toLowerCase() !== matched.userEmail.trim().toLowerCase() ||
+      (cur.userName ?? '').trim() !== matched.userName.trim()
+    : false;
+}
 
 const mockIdentities: Record<string, RepoIdentity> = {
   'repo-gitgud': {
@@ -92,7 +124,10 @@ const mockIdentities: Record<string, RepoIdentity> = {
     pushAccount: null,
     sshIdentityFile: '~/.ssh/id_ed25519',
     sshAgentName: 'Bitwarden SSH Agent',
-    sshAgentKeyCount: 2,
+    sshAgentKeyCount: null,
+    matchedProfileId: 'prof-github',
+    matchedProfileLabel: 'GitHub (mellnDE)',
+    matchedProfileMismatch: false,
     warnings: [],
   },
   'repo-api': {
@@ -109,6 +144,9 @@ const mockIdentities: Record<string, RepoIdentity> = {
     sshIdentityFile: null,
     sshAgentName: null,
     sshAgentKeyCount: null,
+    matchedProfileId: 'prof-github',
+    matchedProfileLabel: 'GitHub (mellnDE)',
+    matchedProfileMismatch: true,
     warnings: [
       'Commit email "alex@workstation.local" looks like a local machine address. Git hosts link commits by email, so it may not appear under your online account.',
     ],
@@ -1026,6 +1064,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     case 'get_repo_identity': {
       const id = String(args.repoId);
       const found = mockIdentities[id] ?? mockIdentities['repo-gitgud'];
+      syncMockIdentityProfile(found);
       return structuredClone(found) as T;
     }
     case 'set_repo_identity': {
@@ -1038,6 +1077,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       cur.userEmail = email || 'dev@mellnde.dev';
       cur.userNameScope = scope;
       cur.userEmailScope = scope;
+      syncMockIdentityProfile(cur);
       cur.warnings = cur.userEmail.endsWith('.local')
         ? [`Commit email "${cur.userEmail}" looks like a local machine address.`]
         : [];
@@ -1045,6 +1085,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       emitLog(id, `git config --${scope} user.name "${cur.userName}" & user.email "${cur.userEmail}"`);
       return structuredClone(cur) as T;
     }
+    case 'cancel_active_operation':
+      return undefined as T;
     case 'test_ssh_connection': {
       const url = String(args.remoteUrl || '');
       const host = url.includes('@') ? url.split('@')[1].split(/[:/]/)[0] : url || 'github.com';
@@ -1056,14 +1098,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         message: `Hi mellnDE! You've successfully authenticated, but ${host} does not provide shell access.`,
         hostKeyIssue: false,
         agentUsed: 'Bitwarden SSH Agent',
+        suggestedName: 'mellnDE',
+        suggestedEmail: '123456+mellnDE@users.noreply.github.com',
       };
       return result as T;
     }
     case 'detect_ssh_agents': {
+      const probeKeys = Boolean(args.probeKeys);
       const info: SshEnvironmentInfo = {
         activeSocket: '~/.bitwarden-ssh-agent.sock',
         activeLabel: 'Bitwarden SSH Agent',
-        activeKeyCount: 2,
+        activeKeyCount: probeKeys ? 2 : 0,
         configuredSocket: mockConfig.settings.sshAgentSocket,
         agents: [
           {
@@ -1071,9 +1116,9 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
             label: 'Bitwarden SSH Agent',
             socketPath: '~/.bitwarden-ssh-agent.sock',
             source: 'login_shell',
-            keyCount: 2,
-            keyLabels: ['ED25519 · github', 'ED25519 · work'],
-            status: 'ready',
+            keyCount: probeKeys ? 2 : 0,
+            keyLabels: probeKeys ? ['ED25519 · github', 'ED25519 · work'] : [],
+            status: probeKeys ? 'ready' : 'detected',
             isActive:
               !mockConfig.settings.sshAgentSocket ||
               mockConfig.settings.sshAgentSocket === '/Users/dev/.bitwarden-ssh-agent.sock',
@@ -1085,7 +1130,7 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
             source: 'process',
             keyCount: 0,
             keyLabels: [],
-            status: 'empty',
+            status: probeKeys ? 'empty' : 'detected',
             isActive: mockConfig.settings.sshAgentSocket === '/tmp/ssh-agent.sock',
           },
         ],
@@ -1094,15 +1139,17 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
     case 'get_diagnostics':
       return [
-        'GitGud v0.1.2',
+        'GitGud v0.1.3',
         'OS: macos (aarch64)',
         'Git: git version 2.56.1 (preview)',
+        `Auto-fetch: enabled=${mockConfig.settings.autoFetchEnabled} (interval=${mockConfig.settings.autoFetchIntervalMinutes}m, include_ssh=${mockConfig.settings.autoFetchSsh})`,
         `SSH accept-new: ${mockConfig.settings.sshAcceptNewHosts}`,
         `SSH agent mode: ${mockConfig.settings.sshAgentSocket || 'auto'}`,
-        'Active SSH agent: Bitwarden SSH Agent (2 keys)',
+        'Active SSH agent: Bitwarden SSH Agent',
+        `Identity profiles: ${mockConfig.settings.identityProfiles.length}`,
         'Detected SSH agents:',
-        '  - Bitwarden SSH Agent [active] ~/.bitwarden-ssh-agent.sock (2 key(s), ready)',
-        '  - System SSH Agent [idle] /tmp/ssh-agent.sock (0 key(s), empty)',
+        '  - Bitwarden SSH Agent [active] ~/.bitwarden-ssh-agent.sock (detected)',
+        '  - System SSH Agent [idle] /tmp/ssh-agent.sock (detected)',
         'Recent Git commands (command, exit code, duration):',
         '  - git fetch --all --prune --tags [exit 0 · 412ms]',
       ].join('\n') as T;
@@ -1114,8 +1161,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return undefined as T;
     case 'check_for_updates':
       return {
-        currentVersion: '0.1.2',
-        latestVersion: '0.1.2',
+        currentVersion: '0.1.3',
+        latestVersion: '0.1.3',
         hasUpdate: false,
         releaseUrl: 'https://github.com/mellnDE/gitgud/releases/latest',
         releaseNotes: '',

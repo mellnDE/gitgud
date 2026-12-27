@@ -19,9 +19,9 @@ use crate::git::ssh_env;
 use crate::models::{
     ActivityCommitBrief, ActivityData, AnalyticsData, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CommitFileStat, ContributorStat,
-    CustomCommandResult, DiffResult, DiscoveredRepo, HotspotStat, LanguageStat, RefBadge,
-    RemoteInfo, RepoIdentity, RepoSummary, SshTestResult, StashEntry, TagInfo, TrackedRepo,
-    WorkingTreeStatus,
+    CustomCommandResult, DiffResult, DiscoveredRepo, HotspotStat, IdentityProfile, LanguageStat,
+    RefBadge, RemoteInfo, RepoIdentity, RepoSummary, SshTestResult, StashEntry, TagInfo,
+    TrackedRepo, WorkingTreeStatus,
 };
 
 pub fn ensure_safe_relative_path(repo_root: &Path, rel: &str) -> Result<PathBuf, AppError> {
@@ -817,6 +817,28 @@ pub async fn abort_operation(runner: &GitRunner, repo: &TrackedRepo) -> Result<(
         }
     }
     Ok(())
+}
+
+pub async fn repo_has_ssh_remote(runner: &GitRunner, repo: &TrackedRepo) -> bool {
+    let out = runner
+        .run_silent(Path::new(&repo.path), &["remote", "-v"], None, &[0, 1])
+        .await;
+    let Ok(out) = out else {
+        return false;
+    };
+    if out.exit_code != 0 {
+        return false;
+    }
+    for line in out.stdout.lines() {
+        let mut parts = line.split_whitespace();
+        let _name = parts.next();
+        if let Some(url) = parts.next() {
+            if parse_remote_endpoint(url).transport == "ssh" {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub async fn fetch_repo(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
@@ -2241,7 +2263,8 @@ async fn detect_ssh_identity_file(host: &str, configured_socket: &str) -> Option
     cmd.args(["-G", host])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     if let Some(path) = ssh_env::get_login_shell_env().path.as_deref() {
         cmd.env("PATH", path);
     }
@@ -2279,9 +2302,115 @@ async fn detect_ssh_identity_file(host: &str, configured_socket: &str) -> Option
     first_candidate
 }
 
+pub fn find_matching_profile<'a>(
+    profiles: &'a [IdentityProfile],
+    host: Option<&str>,
+) -> Option<&'a IdentityProfile> {
+    let raw_host = host?.trim().to_ascii_lowercase();
+    if raw_host.is_empty() {
+        return None;
+    }
+    let normalized = raw_host
+        .split(':')
+        .next()
+        .unwrap_or(raw_host.as_str())
+        .trim();
+    profiles.iter().find(|p| {
+        p.match_hosts.iter().any(|h| {
+            let candidate = h.trim().to_ascii_lowercase();
+            !candidate.is_empty() && (candidate == raw_host || candidate == normalized)
+        })
+    })
+}
+
+pub async fn apply_matching_host_profile(
+    runner: &GitRunner,
+    repo_path: &Path,
+    profiles: &[IdentityProfile],
+) -> Option<String> {
+    if profiles.is_empty() {
+        return None;
+    }
+    let local_email = runner
+        .run_silent(
+            repo_path,
+            &["config", "--local", "--get", "user.email"],
+            None,
+            &[0, 1],
+        )
+        .await
+        .ok()?;
+    if local_email.exit_code == 0 && !local_email.stdout.trim().is_empty() {
+        return None;
+    }
+    let (_, push_url) = resolve_active_push_remote(runner, repo_path).await?;
+    let endpoint = parse_remote_endpoint(&push_url);
+    let profile = find_matching_profile(profiles, endpoint.host.as_deref())?;
+    let name = profile.user_name.trim();
+    let email = profile.user_email.trim();
+    if name.is_empty() || email.is_empty() {
+        return None;
+    }
+    let _ = runner
+        .run(
+            repo_path,
+            None,
+            &["config", "--local", "user.name", name],
+            None,
+        )
+        .await;
+    let _ = runner
+        .run(
+            repo_path,
+            None,
+            &["config", "--local", "user.email", email],
+            None,
+        )
+        .await;
+    Some(profile.label.clone())
+}
+
+async fn lookup_github_noreply(username: &str) -> (Option<String>, String) {
+    let fallback_email = format!("{username}@users.noreply.github.com");
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .user_agent(format!("GitGud/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return (Some(username.to_string()), fallback_email),
+    };
+    let url = format!("https://api.github.com/users/{username}");
+    let resp = match client.get(&url).send().await {
+        Ok(r) if r.status().is_success() => r,
+        _ => return (Some(username.to_string()), fallback_email),
+    };
+    let Ok(val) = resp.json::<serde_json::Value>().await else {
+        return (Some(username.to_string()), fallback_email);
+    };
+    let login = val
+        .get("login")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(username);
+    let name = val
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .or_else(|| Some(login.to_string()));
+    let email = match val.get("id").and_then(|v| v.as_u64()) {
+        Some(id) => format!("{id}+{login}@users.noreply.github.com"),
+        None => format!("{login}@users.noreply.github.com"),
+    };
+    (name, email)
+}
+
 pub async fn get_repo_identity(
     runner: &GitRunner,
     repo: &TrackedRepo,
+    profiles: &[IdentityProfile],
 ) -> Result<RepoIdentity, AppError> {
     let root = Path::new(&repo.path);
     let name_out = runner
@@ -2326,7 +2455,7 @@ pub async fn get_repo_identity(
     let mut push_account: Option<String> = None;
     let mut ssh_identity_file: Option<String> = None;
     let mut ssh_agent_name: Option<String> = None;
-    let mut ssh_agent_key_count: Option<usize> = None;
+    let ssh_agent_key_count: Option<usize> = None;
 
     if endpoint.transport == "https" || endpoint.transport == "http" {
         if let Ok(helper_out) = runner
@@ -2374,10 +2503,27 @@ pub async fn get_repo_identity(
         if let Some(host) = &endpoint.host {
             ssh_identity_file = detect_ssh_identity_file(host, runner.ssh_agent_socket()).await;
         }
-        let agent = ssh_env::resolve_ssh_agent_summary(runner.ssh_agent_socket()).await;
+        // Passive zero-IPC lookup so repo switching never triggers Bitwarden unlock prompts.
+        let agent = ssh_env::resolve_ssh_agent_passive(runner.ssh_agent_socket());
         ssh_agent_name = Some(agent.label);
-        ssh_agent_key_count = agent.key_count;
     }
+
+    let matched = find_matching_profile(profiles, endpoint.host.as_deref());
+    let matched_profile_id = matched.map(|p| p.id.clone());
+    let matched_profile_label = matched.map(|p| p.label.clone());
+    let matched_profile_mismatch = matched
+        .map(|p| {
+            let email_diff = user_email
+                .as_deref()
+                .map(|e| !e.eq_ignore_ascii_case(p.user_email.trim()))
+                .unwrap_or(true);
+            let name_diff = user_name
+                .as_deref()
+                .map(|n| n.trim() != p.user_name.trim())
+                .unwrap_or(true);
+            email_diff || name_diff
+        })
+        .unwrap_or(false);
 
     let mut warnings = Vec::new();
     if user_email.is_none() {
@@ -2394,18 +2540,6 @@ pub async fn get_repo_identity(
     }
     if user_name.is_none() {
         warnings.push("No Git commit author name is configured.".to_string());
-    }
-    if endpoint.transport == "ssh"
-        && ssh_agent_key_count == Some(0)
-        && ssh_identity_file
-            .as_deref()
-            .map(|p| !expand_tilde(p).exists())
-            .unwrap_or(true)
-    {
-        warnings.push(
-            "No SSH keys detected in the active SSH agent (it may be locked) and no default ~/.ssh key file found."
-                .to_string(),
-        );
     }
     if let (Some(acct), Some(name), Some(email)) = (&push_account, &user_name, &user_email) {
         let acct_l = acct.to_ascii_lowercase();
@@ -2435,6 +2569,9 @@ pub async fn get_repo_identity(
         ssh_identity_file,
         ssh_agent_name,
         ssh_agent_key_count,
+        matched_profile_id,
+        matched_profile_label,
+        matched_profile_mismatch,
         warnings,
     })
 }
@@ -2445,6 +2582,7 @@ pub async fn set_repo_identity(
     user_name: &str,
     user_email: &str,
     scope: &str,
+    profiles: &[IdentityProfile],
 ) -> Result<RepoIdentity, AppError> {
     let scope = scope.trim();
     if scope != "local" && scope != "global" {
@@ -2488,7 +2626,7 @@ pub async fn set_repo_identity(
         }
     }
 
-    get_repo_identity(runner, repo).await
+    get_repo_identity(runner, repo, profiles).await
 }
 
 pub async fn test_ssh_connection(
@@ -2525,7 +2663,8 @@ pub async fn test_ssh_connection(
         ));
     };
 
-    let agent = ssh_env::resolve_ssh_agent_summary(configured_agent_socket).await;
+    // Resolve passively so Test SSH never sends an extra ssh-add -l prompt before ssh -T.
+    let agent = ssh_env::resolve_ssh_agent_passive(configured_agent_socket);
     let target = format!("{ssh_user}@{host}");
     let mut cmd = TokioCommand::new(ssh_env::preferred_ssh_binary());
     if let Some(path) = ssh_env::get_login_shell_env().path.as_deref() {
@@ -2534,7 +2673,17 @@ pub async fn test_ssh_connection(
     if let Some(sock) = &agent.socket_path {
         cmd.env("SSH_AUTH_SOCK", sock);
     }
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15"]);
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=15",
+        "-o",
+        "ServerAliveInterval=10",
+        "-o",
+        "ServerAliveCountMax=2",
+    ]);
     if accept_new_hosts {
         cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
     }
@@ -2544,7 +2693,8 @@ pub async fn test_ssh_connection(
     cmd.arg(&target)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     #[cfg(target_os = "windows")]
     {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -2584,12 +2734,25 @@ pub async fn test_ssh_connection(
 
     if !authenticated && combined.contains("Permission denied (publickey)") {
         message.push_str(&format!(
-            " (Active SSH agent: {} — {} key(s) visible, status: {}. Check Settings → SSH Agent or unlock your vault.)",
-            agent.label,
-            agent.key_count.unwrap_or(0),
-            agent.status
+            " (Active SSH agent: {}. Check Settings → SSH Agent → Check Keys or unlock your vault.)",
+            agent.label
         ));
     }
+
+    let (suggested_name, suggested_email) = if authenticated {
+        if let Some(ref acct) = account_name {
+            if host.eq_ignore_ascii_case("github.com") {
+                let (name, email) = lookup_github_noreply(acct).await;
+                (name, Some(email))
+            } else {
+                (Some(acct.clone()), None)
+            }
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
 
     Ok(SshTestResult {
         host,
@@ -2599,6 +2762,8 @@ pub async fn test_ssh_connection(
         message,
         host_key_issue,
         agent_used: Some(agent.label),
+        suggested_name,
+        suggested_email,
     })
 }
 
@@ -2612,12 +2777,18 @@ pub async fn get_diagnostics(
     let git_ver = detect_git_version(runner)
         .await
         .unwrap_or_else(|e| format!("unavailable ({e})"));
-    let ssh_env_info = ssh_env::detect_ssh_agents(&settings.ssh_agent_socket).await;
+    let ssh_env_info = ssh_env::detect_ssh_agents(&settings.ssh_agent_socket, false).await;
 
     let mut lines = vec![
         format!("GitGud v{}", env!("CARGO_PKG_VERSION")),
         format!("OS: {} ({})", std::env::consts::OS, std::env::consts::ARCH),
         format!("Git: {git_ver}"),
+        format!(
+            "Auto-fetch: enabled={} (interval={}m, include_ssh={})",
+            settings.auto_fetch_enabled,
+            settings.auto_fetch_interval_minutes,
+            settings.auto_fetch_ssh
+        ),
         format!("SSH accept-new: {}", settings.ssh_accept_new_hosts),
         format!(
             "SSH agent mode: {}",
@@ -2628,21 +2799,20 @@ pub async fn get_diagnostics(
             }
         ),
         format!(
-            "Active SSH agent: {} ({} keys)",
+            "Active SSH agent: {}",
             ssh_env_info.active_label.as_deref().unwrap_or("none"),
-            ssh_env_info.active_key_count
         ),
+        format!("Identity profiles: {}", settings.identity_profiles.len()),
     ];
 
     if !ssh_env_info.agents.is_empty() {
         lines.push("Detected SSH agents:".to_string());
         for a in &ssh_env_info.agents {
             lines.push(format!(
-                "  - {} [{}] {} ({} key(s), {})",
+                "  - {} [{}] {} ({})",
                 a.label,
                 if a.is_active { "active" } else { "idle" },
                 a.socket_path,
-                a.key_count,
                 a.status
             ));
         }

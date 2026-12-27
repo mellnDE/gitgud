@@ -11,6 +11,7 @@ import {
   RefreshCw,
   Search,
   Trash2,
+  X,
 } from 'lucide-react';
 import { formatRelativeTime } from '../../lib/format';
 import { api } from '../../lib/tauri';
@@ -29,6 +30,7 @@ export function DashboardView() {
     fetchingAll,
     selectRepo,
     fetchAll,
+    cancelBusyAction,
     refreshSummaries,
     openAddRepoModal,
     togglePin,
@@ -131,6 +133,17 @@ export function DashboardView() {
               <RefreshCw size={13} className={fetchingAll ? 'spin' : ''} />
               {fetchingAll ? 'Fetching All…' : 'Fetch All'}
             </button>
+            {fetchingAll && (
+              <button
+                type="button"
+                className="btn btn-ghost"
+                onClick={cancelBusyAction}
+                title="Cancel running Git operation"
+              >
+                <X size={13} />
+                Cancel
+              </button>
+            )}
             <button type="button" className="btn btn-primary" onClick={() => openAddRepoModal('local')}>
               <Plus size={14} />
               Add Repository

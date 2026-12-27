@@ -257,17 +257,27 @@ export type RepoTab =
   | 'files'
   | 'analytics';
 
+export interface IdentityProfile {
+  id: string;
+  label: string;
+  userName: string;
+  userEmail: string;
+  matchHosts: string[];
+}
+
 export interface AppSettings {
   theme: ThemeMode;
   layoutPreset: LayoutPreset;
   visibility: ModuleVisibility;
   autoFetchEnabled: boolean;
   autoFetchIntervalMinutes: number;
+  autoFetchSsh: boolean;
   preferredEditor: string;
   gitBinaryPath: string;
   checkUpdates: boolean;
   sshAcceptNewHosts: boolean;
   sshAgentSocket: string;
+  identityProfiles: IdentityProfile[];
 }
 
 export interface AppConfig {
@@ -306,7 +316,7 @@ export interface SshAgentCandidate {
   source: string;
   keyCount: number;
   keyLabels: string[];
-  status: 'ready' | 'empty' | 'locked_or_unavailable' | string;
+  status: 'ready' | 'empty' | 'detected' | 'locked_or_unavailable' | string;
   isActive: boolean;
 }
 
@@ -332,6 +342,9 @@ export interface RepoIdentity {
   sshIdentityFile: string | null;
   sshAgentName: string | null;
   sshAgentKeyCount: number | null;
+  matchedProfileId: string | null;
+  matchedProfileLabel: string | null;
+  matchedProfileMismatch: boolean;
   warnings: string[];
 }
 
@@ -343,4 +356,6 @@ export interface SshTestResult {
   message: string;
   hostKeyIssue: boolean;
   agentUsed: string | null;
+  suggestedName: string | null;
+  suggestedEmail: string | null;
 }

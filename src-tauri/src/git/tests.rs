@@ -483,6 +483,8 @@ fn test_parse_remote_endpoint_and_identity_helpers() {
     let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
     assert!(parsed.ssh_accept_new_hosts);
     assert_eq!(parsed.ssh_agent_socket, "");
+    assert!(!parsed.auto_fetch_ssh);
+    assert!(parsed.identity_profiles.is_empty());
 }
 
 #[test]
@@ -557,16 +559,24 @@ async fn test_repo_identity_get_set_and_unset_local() {
         added_at: 0,
     };
 
-    let initial = operations::get_repo_identity(&runner, &repo).await.unwrap();
+    let initial = operations::get_repo_identity(&runner, &repo, &[])
+        .await
+        .unwrap();
     assert_eq!(initial.transport, "ssh");
     assert_eq!(initial.remote_host.as_deref(), Some("github.com"));
     assert_eq!(initial.user_name.as_deref(), Some("Test Dev"));
     assert_eq!(initial.user_name_scope.as_deref(), Some("local"));
 
-    let updated =
-        operations::set_repo_identity(&runner, &repo, "mellnDE", "alex@workstation.local", "local")
-            .await
-            .unwrap();
+    let updated = operations::set_repo_identity(
+        &runner,
+        &repo,
+        "mellnDE",
+        "alex@workstation.local",
+        "local",
+        &[],
+    )
+    .await
+    .unwrap();
     assert_eq!(updated.user_name.as_deref(), Some("mellnDE"));
     assert_eq!(
         updated.user_email.as_deref(),
@@ -575,11 +585,125 @@ async fn test_repo_identity_get_set_and_unset_local() {
     assert!(!updated.warnings.is_empty());
 
     // Clear local override cleanly
-    let cleared = operations::set_repo_identity(&runner, &repo, "", "", "local")
+    let cleared = operations::set_repo_identity(&runner, &repo, "", "", "local", &[])
         .await
         .unwrap();
     // Either inherits global or becomes None; should succeed without error
     let _ = cleared.user_name;
+}
+
+#[tokio::test]
+async fn test_identity_profile_matching_and_ssh_remote_check() {
+    use crate::models::IdentityProfile;
+
+    let profiles = vec![
+        IdentityProfile {
+            id: "gh".into(),
+            label: "GitHub".into(),
+            user_name: "mellnDE".into(),
+            user_email: "123+mellnDE@users.noreply.github.com".into(),
+            match_hosts: vec!["GitHub.com".into()],
+        },
+        IdentityProfile {
+            id: "work".into(),
+            label: "Work".into(),
+            user_name: "Alex".into(),
+            user_email: "alex@company.example".into(),
+            match_hosts: vec!["git.company.example".into()],
+        },
+    ];
+
+    assert_eq!(
+        operations::find_matching_profile(&profiles, Some("github.com")).map(|p| p.id.as_str()),
+        Some("gh")
+    );
+    assert_eq!(
+        operations::find_matching_profile(&profiles, Some("gitlab.com")),
+        None
+    );
+
+    let tmp = TempDir::new().unwrap();
+    let ssh_dir = tmp.path().join("ssh-repo");
+    let https_dir = tmp.path().join("https-repo");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    fs::create_dir_all(&https_dir).unwrap();
+
+    let runner = GitRunner::with_options("git".to_string(), None, true, String::new());
+    runner
+        .run(&ssh_dir, None, &["init", "-b", "main"], None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &ssh_dir,
+            None,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:mellnDE/sample.git",
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    runner
+        .run(&https_dir, None, &["init", "-b", "main"], None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &https_dir,
+            None,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://github.com/mellnDE/sample.git",
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ssh_repo = TrackedRepo {
+        id: "r-ssh".into(),
+        name: "ssh-repo".into(),
+        path: ssh_dir.to_string_lossy().to_string(),
+        pinned: false,
+        color: "#3b82f6".into(),
+        added_at: 0,
+    };
+    let https_repo = TrackedRepo {
+        id: "r-https".into(),
+        name: "https-repo".into(),
+        path: https_dir.to_string_lossy().to_string(),
+        pinned: false,
+        color: "#22c55e".into(),
+        added_at: 0,
+    };
+
+    assert!(operations::repo_has_ssh_remote(&runner, &ssh_repo).await);
+    assert!(!operations::repo_has_ssh_remote(&runner, &https_repo).await);
+
+    // Auto-apply matching profile when no local user.email override exists
+    let applied = operations::apply_matching_host_profile(&runner, &ssh_dir, &profiles).await;
+    assert_eq!(applied.as_deref(), Some("GitHub"));
+    let id_after = operations::get_repo_identity(&runner, &ssh_repo, &profiles)
+        .await
+        .unwrap();
+    assert_eq!(id_after.user_name.as_deref(), Some("mellnDE"));
+    assert_eq!(
+        id_after.user_email.as_deref(),
+        Some("123+mellnDE@users.noreply.github.com")
+    );
+    assert_eq!(id_after.matched_profile_id.as_deref(), Some("gh"));
+    assert!(!id_after.matched_profile_mismatch);
+
+    // Must not overwrite existing explicit local override
+    let second = operations::apply_matching_host_profile(&runner, &ssh_dir, &profiles).await;
+    assert_eq!(second, None);
 }
 
 #[tokio::test]
@@ -666,4 +790,75 @@ async fn test_init_repo_pulls_remote_non_main_default_branch() {
 
     let pulled = fs::read_to_string(init_path.join("hello.txt")).unwrap();
     assert_eq!(pulled, "from remote develop\n");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_runner_network_timeout_and_cancel() {
+    use std::time::{Duration, Instant};
+    use tokio::sync::watch;
+
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let setup_runner = GitRunner::with_options("git".to_string(), None, true, String::new());
+    setup_runner.run(dir, None, &["init"], None).await.unwrap();
+    setup_runner
+        .run(
+            dir,
+            None,
+            &[
+                "config",
+                "--local",
+                "core.sshCommand",
+                "sh -c 'sleep 10' --",
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Test 1: timeout aborts hung network command well before sleep 10 completes
+    let timeout_runner = GitRunner::with_options("git".to_string(), None, true, String::new())
+        .with_network_timeout(Duration::from_millis(250));
+    let start = Instant::now();
+    let err = timeout_runner
+        .run(
+            dir,
+            None,
+            &["ls-remote", "git@example.invalid:a/b.git"],
+            None,
+        )
+        .await
+        .expect_err("expected timeout error");
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(
+        err.to_string().contains("timed out"),
+        "unexpected error: {err}"
+    );
+
+    // Test 2: cancel signal aborts hung network command immediately
+    let (cancel_tx, cancel_rx) = watch::channel(0u64);
+    let cancel_runner = GitRunner::with_options("git".to_string(), None, true, String::new())
+        .with_cancel_rx(cancel_rx)
+        .with_network_timeout(Duration::from_secs(30));
+    let trigger = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        cancel_tx.send_modify(|g| *g = g.wrapping_add(1));
+    });
+    let start = Instant::now();
+    let err = cancel_runner
+        .run(
+            dir,
+            None,
+            &["ls-remote", "git@example.invalid:a/b.git"],
+            None,
+        )
+        .await
+        .expect_err("expected cancel error");
+    trigger.await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(3));
+    assert!(
+        err.to_string().contains("Cancelled:"),
+        "unexpected error: {err}"
+    );
 }

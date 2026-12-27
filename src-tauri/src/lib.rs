@@ -35,6 +35,7 @@ pub fn run() {
             let initial_cfg = store.load();
             let config = Arc::new(RwLock::new(initial_cfg));
             let (log_tx, mut log_rx) = broadcast::channel::<CommandLogEntry>(256);
+            let (cancel_tx, _) = tokio::sync::watch::channel(0u64);
             let recent_logs = Arc::new(RwLock::new(VecDeque::<CommandLogEntry>::with_capacity(50)));
 
             let state = AppState {
@@ -43,6 +44,7 @@ pub fn run() {
                 log_tx: log_tx.clone(),
                 recent_logs: Arc::clone(&recent_logs),
                 watcher: RepoWatcher::new(),
+                cancel_tx,
             };
             app.manage(state);
 
@@ -76,11 +78,20 @@ pub fn run() {
                 let mut last_run = Instant::now();
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
-                    let (enabled, interval_mins, git_bin, ssh_accept_new, ssh_agent_sock, repos) = {
+                    let (
+                        enabled,
+                        interval_mins,
+                        auto_fetch_ssh,
+                        git_bin,
+                        ssh_accept_new,
+                        ssh_agent_sock,
+                        repos,
+                    ) = {
                         let guard = cfg_for_fetch.read().await;
                         (
                             guard.settings.auto_fetch_enabled,
                             guard.settings.auto_fetch_interval_minutes.max(1),
+                            guard.settings.auto_fetch_ssh,
                             guard.settings.git_binary_path.clone(),
                             guard.settings.ssh_accept_new_hosts,
                             guard.settings.ssh_agent_socket.clone(),
@@ -99,13 +110,23 @@ pub fn run() {
                         Some(tx_for_fetch.clone()),
                         ssh_accept_new,
                         ssh_agent_sock,
-                    );
+                    )
+                    .with_network_timeout(Duration::from_secs(30));
+                    let mut fetched_any = false;
                     for repo in repos {
-                        if std::path::Path::new(&repo.path).exists() {
-                            let _ = operations::fetch_repo(&runner, &repo).await;
+                        if !std::path::Path::new(&repo.path).exists() {
+                            continue;
                         }
+                        if !auto_fetch_ssh && operations::repo_has_ssh_remote(&runner, &repo).await
+                        {
+                            continue;
+                        }
+                        let _ = operations::fetch_repo(&runner, &repo).await;
+                        fetched_any = true;
                     }
-                    let _ = handle_for_fetch.emit("auto-fetch-completed", ());
+                    if fetched_any {
+                        let _ = handle_for_fetch.emit("auto-fetch-completed", ());
+                    }
                 }
             });
 
@@ -139,6 +160,7 @@ pub fn run() {
             commands::abort_operation,
             commands::fetch_repo,
             commands::fetch_all_repos,
+            commands::cancel_active_operation,
             commands::pull_repo,
             commands::push_repo,
             commands::list_remotes,

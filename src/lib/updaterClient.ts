@@ -32,8 +32,8 @@ export async function checkForAppUpdate(): Promise<UpdateInfo> {
       return { ...fallback, hasUpdate: false, canInstallInApp: false };
     }
     return {
-      currentVersion: '0.1.2',
-      latestVersion: '0.1.2',
+      currentVersion: '0.1.3',
+      latestVersion: '0.1.3',
       hasUpdate: false,
       releaseUrl: 'https://github.com/mellnDE/gitgud/releases',
       releaseNotes: '',

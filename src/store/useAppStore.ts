@@ -89,6 +89,7 @@ interface AppStoreState {
   cycleTheme: () => Promise<void>;
 
   fetchAll: () => Promise<void>;
+  cancelBusyAction: () => Promise<void>;
   runRepoAction: (
     label: string,
     fn: (repoId: string) => Promise<unknown>,
@@ -106,11 +107,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   visibility: { ...PRESET_VISIBILITY.standard },
   autoFetchEnabled: true,
   autoFetchIntervalMinutes: 5,
+  autoFetchSsh: false,
   preferredEditor: 'code',
   gitBinaryPath: 'git',
   checkUpdates: true,
   sshAcceptNewHosts: true,
   sshAgentSocket: '',
+  identityProfiles: [],
 };
 
 function applyThemeToDocument(theme: ThemeMode) {
@@ -291,7 +294,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set((s) => ({ toasts: [...s.toasts.slice(-4), { id, kind, text }] }));
     window.setTimeout(() => {
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) }));
-    }, 3600);
+    }, kind === 'error' ? 7000 : 3600);
   },
 
   dismissToast: (id) => set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
@@ -304,6 +307,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     set({ settings: next });
     try {
       await api.updateSettings(next);
+      if (
+        get().activeRepoId &&
+        ('identityProfiles' in patch || 'sshAgentSocket' in patch)
+      ) {
+        get().refreshIdentity(get().activeRepoId!);
+      }
     } catch (err) {
       get().pushToast('error', `Failed to save settings: ${err}`);
     }
@@ -355,10 +364,19 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         get().pushToast('info', `Fetched with ${errors.length} warning(s)`);
       }
     } catch (err) {
-      get().pushToast('error', String(err));
+      const msg = String(err);
+      if (msg.includes('Cancelled:')) {
+        get().pushToast('info', 'Operation cancelled');
+      } else {
+        get().pushToast('error', msg);
+      }
     } finally {
       set({ fetchingAll: false });
     }
+  },
+
+  cancelBusyAction: async () => {
+    await api.cancelActiveOperation().catch(() => {});
   },
 
   runRepoAction: async (label, fn, successMsg) => {
@@ -372,7 +390,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (successMsg) get().pushToast('success', successMsg);
       return true;
     } catch (err) {
-      get().pushToast('error', String(err));
+      const msg = String(err);
+      if (msg.includes('Cancelled:')) {
+        get().pushToast('info', 'Operation cancelled');
+      } else {
+        get().pushToast('error', msg);
+      }
       return false;
     } finally {
       set({ busyAction: null });

@@ -137,6 +137,7 @@ export const api = {
   abortOperation: (repoId: string) => call<void>('abort_operation', { repoId }),
   fetchRepo: (repoId: string) => call<void>('fetch_repo', { repoId }),
   fetchAllRepos: () => call<string[]>('fetch_all_repos'),
+  cancelActiveOperation: () => call<void>('cancel_active_operation'),
   pullRepo: (repoId: string, rebase = false) => call<string>('pull_repo', { repoId, rebase }),
   pushRepo: (repoId: string, setUpstream = false, forceWithLease = false) =>
     call<string>('push_repo', { repoId, setUpstream, forceWithLease }),
@@ -209,7 +210,8 @@ export const api = {
   setRepoIdentity: (repoId: string, userName: string, userEmail: string, scope: 'local' | 'global') =>
     call<RepoIdentity>('set_repo_identity', { repoId, userName, userEmail, scope }),
   testSshConnection: (remoteUrl: string) => call<SshTestResult>('test_ssh_connection', { remoteUrl }),
-  detectSshAgents: () => call<SshEnvironmentInfo>('detect_ssh_agents'),
+  detectSshAgents: (probeKeys = false) =>
+    call<SshEnvironmentInfo>('detect_ssh_agents', { probeKeys }),
   getDiagnostics: () => call<string>('get_diagnostics'),
   detectGitVersion: () => call<string>('detect_git_version'),
   openInEditor: (path: string) => call<void>('open_in_editor', { path }),

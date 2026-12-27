@@ -20,8 +20,6 @@ pub struct LoginShellEnv {
 pub struct ResolvedSshAgent {
     pub socket_path: Option<String>,
     pub label: String,
-    pub key_count: Option<usize>,
-    pub status: String,
 }
 
 static LOGIN_SHELL_ENV: OnceLock<LoginShellEnv> = OnceLock::new();
@@ -416,7 +414,8 @@ async fn probe_agent_socket(socket_path: Option<&str>) -> (String, Vec<String>) 
     cmd.arg("-l")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     if let Some(path) = get_login_shell_env().path.as_deref() {
         cmd.env("PATH", path);
@@ -461,7 +460,7 @@ struct ProbedAgent {
     keys: Vec<String>,
 }
 
-pub async fn detect_ssh_agents(configured_socket: &str) -> SshEnvironmentInfo {
+pub async fn detect_ssh_agents(configured_socket: &str, probe_keys: bool) -> SshEnvironmentInfo {
     let cfg = configured_socket.trim().to_string();
 
     #[cfg(unix)]
@@ -469,7 +468,11 @@ pub async fn detect_ssh_agents(configured_socket: &str) -> SshEnvironmentInfo {
         let raw_candidates = collect_candidate_sockets(&cfg);
         let mut probed = Vec::with_capacity(raw_candidates.len());
         for (path, label, source) in raw_candidates {
-            let (status, keys) = probe_agent_socket(Some(&path)).await;
+            let (status, keys) = if probe_keys {
+                probe_agent_socket(Some(&path)).await
+            } else {
+                ("detected".to_string(), Vec::new())
+            };
             let key_count = keys.len();
             probed.push(ProbedAgent {
                 path,
@@ -516,7 +519,11 @@ pub async fn detect_ssh_agents(configured_socket: &str) -> SshEnvironmentInfo {
     #[cfg(windows)]
     {
         let pipe = r"\\.\pipe\openssh-ssh-agent".to_string();
-        let (status, keys) = probe_agent_socket(None).await;
+        let (status, keys) = if probe_keys {
+            probe_agent_socket(None).await
+        } else {
+            ("detected".to_string(), Vec::new())
+        };
         let key_count = keys.len();
         let label = "Windows OpenSSH Agent (Bitwarden / 1Password / System)".to_string();
         let candidate = SshAgentCandidate {
@@ -638,39 +645,38 @@ pub fn resolve_ssh_auth_sock_sync(configured_socket: &str) -> Option<String> {
     }
 }
 
-pub async fn resolve_ssh_agent_summary(configured_socket: &str) -> ResolvedSshAgent {
-    let info = detect_ssh_agents(configured_socket).await;
-    if let Some(label) = info.active_label {
-        let active_status = info
-            .agents
-            .iter()
-            .find(|a| a.is_active)
-            .map(|a| a.status.clone())
-            .unwrap_or_else(|| "unknown".to_string());
-        let socket_path = resolve_ssh_auth_sock_sync(configured_socket);
-        return ResolvedSshAgent {
-            socket_path,
-            label,
-            key_count: Some(info.active_key_count),
-            status: active_status,
-        };
+/// Synchronous, zero-IPC resolution of the active SSH agent label & socket path.
+/// Never invokes `ssh-add -l`, so it can never trigger password-manager unlock prompts.
+pub fn resolve_ssh_agent_passive(configured_socket: &str) -> ResolvedSshAgent {
+    #[cfg(unix)]
+    {
+        let sock = resolve_ssh_auth_sock_sync(configured_socket);
+        if let Some(ref s) = sock {
+            return ResolvedSshAgent {
+                label: classify_agent_label(s, "SSH Agent"),
+                socket_path: sock,
+            };
+        }
+        let cfg = configured_socket.trim();
+        if !cfg.is_empty() && cfg != "auto" {
+            let expanded = expand_tilde(cfg);
+            return ResolvedSshAgent {
+                label: classify_agent_label(&expanded, "Custom SSH Agent"),
+                socket_path: Some(expanded),
+            };
+        }
+        ResolvedSshAgent {
+            socket_path: None,
+            label: "None detected".to_string(),
+        }
     }
 
-    let cfg = configured_socket.trim();
-    if !cfg.is_empty() && cfg != "auto" {
-        let expanded = expand_tilde(cfg);
-        return ResolvedSshAgent {
-            socket_path: Some(expanded.clone()),
-            label: classify_agent_label(&expanded, "Custom SSH Agent"),
-            key_count: Some(0),
-            status: "locked_or_unavailable".to_string(),
-        };
-    }
-
-    ResolvedSshAgent {
-        socket_path: None,
-        label: "None detected".to_string(),
-        key_count: Some(0),
-        status: "empty".to_string(),
+    #[cfg(windows)]
+    {
+        let _ = configured_socket;
+        ResolvedSshAgent {
+            socket_path: None,
+            label: "Windows OpenSSH Agent (Bitwarden / 1Password / System)".to_string(),
+        }
     }
 }

@@ -15,6 +15,7 @@ import {
   Sun,
   Terminal,
   TerminalSquare,
+  X,
 } from 'lucide-react';
 import { api, openFolderInOs } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
@@ -38,6 +39,7 @@ export function TopBar() {
     setSettingsModalOpen,
     cycleTheme,
     fetchAll,
+    cancelBusyAction,
     runRepoAction,
     pushToast,
   } = useAppStore();
@@ -165,6 +167,18 @@ export function TopBar() {
               )}
             </button>
 
+            {(busyAction === 'fetch' || busyAction === 'pull' || busyAction === 'push') && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={cancelBusyAction}
+                title="Cancel running Git operation"
+              >
+                <X size={12} />
+                <span>Cancel</span>
+              </button>
+            )}
+
             <IdentityPopover />
 
             <div className="topbar-divider" />
@@ -208,6 +222,17 @@ export function TopBar() {
               <RefreshCw size={12} className={fetchingAll ? 'spin' : ''} />
               <span>{fetchingAll ? 'Fetching…' : 'Fetch All'}</span>
             </button>
+            {fetchingAll && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={cancelBusyAction}
+                title="Cancel running Git operation"
+              >
+                <X size={12} />
+                <span>Cancel</span>
+              </button>
+            )}
           </>
         )}
       </div>

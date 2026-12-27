@@ -352,6 +352,17 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityProfile {
+    pub id: String,
+    pub label: String,
+    pub user_name: String,
+    pub user_email: String,
+    #[serde(default)]
+    pub match_hosts: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
@@ -360,6 +371,8 @@ pub struct AppSettings {
     pub visibility: ModuleVisibility,
     pub auto_fetch_enabled: bool,
     pub auto_fetch_interval_minutes: u64,
+    #[serde(default)]
+    pub auto_fetch_ssh: bool,
     pub preferred_editor: String,
     pub git_binary_path: String,
     pub check_updates: bool,
@@ -367,6 +380,8 @@ pub struct AppSettings {
     pub ssh_accept_new_hosts: bool,
     #[serde(default)]
     pub ssh_agent_socket: String,
+    #[serde(default)]
+    pub identity_profiles: Vec<IdentityProfile>,
 }
 
 impl Default for AppSettings {
@@ -377,11 +392,13 @@ impl Default for AppSettings {
             visibility: ModuleVisibility::default(),
             auto_fetch_enabled: true,
             auto_fetch_interval_minutes: 5,
+            auto_fetch_ssh: false,
             preferred_editor: "code".to_string(),
             git_binary_path: "git".to_string(),
             check_updates: true,
             ssh_accept_new_hosts: true,
             ssh_agent_socket: String::new(),
+            identity_profiles: Vec::new(),
         }
     }
 }
@@ -461,6 +478,9 @@ pub struct RepoIdentity {
     pub ssh_identity_file: Option<String>,
     pub ssh_agent_name: Option<String>,
     pub ssh_agent_key_count: Option<usize>,
+    pub matched_profile_id: Option<String>,
+    pub matched_profile_label: Option<String>,
+    pub matched_profile_mismatch: bool,
     pub warnings: Vec<String>,
 }
 
@@ -474,4 +494,6 @@ pub struct SshTestResult {
     pub message: String,
     pub host_key_issue: bool,
     pub agent_used: Option<String>,
+    pub suggested_name: Option<String>,
+    pub suggested_email: Option<String>,
 }

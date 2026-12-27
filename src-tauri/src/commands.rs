@@ -31,6 +31,7 @@ pub struct AppState {
     pub log_tx: broadcast::Sender<CommandLogEntry>,
     pub recent_logs: Arc<RwLock<VecDeque<CommandLogEntry>>>,
     pub watcher: RepoWatcher,
+    pub cancel_tx: tokio::sync::watch::Sender<u64>,
 }
 
 impl AppState {
@@ -42,6 +43,7 @@ impl AppState {
             guard.settings.ssh_accept_new_hosts,
             guard.settings.ssh_agent_socket.clone(),
         )
+        .with_cancel_rx(self.cancel_tx.subscribe())
     }
 
     pub async fn find_repo(&self, repo_id: &str) -> Result<TrackedRepo, AppError> {
@@ -212,6 +214,13 @@ pub async fn clone_repository(
     let runner = state.runner().await;
     let cloned_path =
         operations::clone_repo(&runner, &url, std::path::Path::new(&dest_path)).await?;
+    let profiles = state.config.read().await.settings.identity_profiles.clone();
+    let _ = operations::apply_matching_host_profile(
+        &runner,
+        std::path::Path::new(&cloned_path),
+        &profiles,
+    )
+    .await;
     add_repo(state, cloned_path, custom_name).await
 }
 
@@ -235,6 +244,10 @@ pub async fn init_repository(
         pull_remote.unwrap_or(false),
     )
     .await?;
+    let profiles = state.config.read().await.settings.identity_profiles.clone();
+    let _ =
+        operations::apply_matching_host_profile(&runner, std::path::Path::new(&created), &profiles)
+            .await;
     add_repo(state, created, custom_name).await
 }
 
@@ -416,10 +429,19 @@ pub async fn fetch_all_repos(state: State<'_, AppState>) -> Result<Vec<String>, 
             continue;
         }
         if let Err(e) = operations::fetch_repo(&runner, &repo).await {
+            if e.to_string().contains("Cancelled:") {
+                return Err(e);
+            }
             errors.push(format!("{}: {}", repo.name, e));
         }
     }
     Ok(errors)
+}
+
+#[tauri::command]
+pub async fn cancel_active_operation(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.cancel_tx.send_modify(|g| *g = g.wrapping_add(1));
+    Ok(())
 }
 
 #[tauri::command]
@@ -879,8 +901,9 @@ pub async fn get_repo_identity(
     repo_id: String,
 ) -> Result<RepoIdentity, AppError> {
     let repo = state.find_repo(&repo_id).await?;
+    let profiles = state.config.read().await.settings.identity_profiles.clone();
     let runner = state.runner().await;
-    operations::get_repo_identity(&runner, &repo).await
+    operations::get_repo_identity(&runner, &repo, &profiles).await
 }
 
 #[tauri::command]
@@ -892,8 +915,9 @@ pub async fn set_repo_identity(
     scope: String,
 ) -> Result<RepoIdentity, AppError> {
     let repo = state.find_repo(&repo_id).await?;
+    let profiles = state.config.read().await.settings.identity_profiles.clone();
     let runner = state.runner().await;
-    operations::set_repo_identity(&runner, &repo, &user_name, &user_email, &scope).await
+    operations::set_repo_identity(&runner, &repo, &user_name, &user_email, &scope, &profiles).await
 }
 
 #[tauri::command]
@@ -912,9 +936,12 @@ pub async fn test_ssh_connection(
 }
 
 #[tauri::command]
-pub async fn detect_ssh_agents(state: State<'_, AppState>) -> Result<SshEnvironmentInfo, AppError> {
+pub async fn detect_ssh_agents(
+    state: State<'_, AppState>,
+    probe_keys: Option<bool>,
+) -> Result<SshEnvironmentInfo, AppError> {
     let agent_socket = state.config.read().await.settings.ssh_agent_socket.clone();
-    Ok(ssh_env::detect_ssh_agents(&agent_socket).await)
+    Ok(ssh_env::detect_ssh_agents(&agent_socket, probe_keys.unwrap_or(false)).await)
 }
 
 #[tauri::command]

@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { ClipboardCopy, Download, ExternalLink, RefreshCw, X } from 'lucide-react';
+import { ClipboardCopy, Download, ExternalLink, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { api, openExternalUrl } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
-import type { SshEnvironmentInfo, ThemeMode } from '../../types/git';
+import type { IdentityProfile, SshEnvironmentInfo, ThemeMode } from '../../types/git';
 
 export function SettingsModal() {
   const {
@@ -24,10 +24,15 @@ export function SettingsModal() {
   const [customMode, setCustomMode] = useState(false);
   const [copyingDiag, setCopyingDiag] = useState(false);
 
-  const loadSshAgents = async () => {
+  const [profLabel, setProfLabel] = useState('');
+  const [profName, setProfName] = useState('');
+  const [profEmail, setProfEmail] = useState('');
+  const [profHosts, setProfHosts] = useState('');
+
+  const loadSshAgents = async (probeKeys = false) => {
     setLoadingAgents(true);
     try {
-      const info = await api.detectSshAgents();
+      const info = await api.detectSshAgents(probeKeys);
       setSshEnv(info);
     } catch {
       // Quietly ignore if detection fails
@@ -38,7 +43,7 @@ export function SettingsModal() {
 
   useEffect(() => {
     if (!settingsModalOpen) return;
-    loadSshAgents();
+    loadSshAgents(false);
     const cur = settings.sshAgentSocket.trim();
     setCustomMode(Boolean(cur));
   }, [settingsModalOpen, settings.sshAgentSocket]);
@@ -74,6 +79,39 @@ export function SettingsModal() {
     } finally {
       setCopyingDiag(false);
     }
+  };
+
+  const handleAddProfile = async () => {
+    const userName = profName.trim();
+    const userEmail = profEmail.trim();
+    if (!userName || !userEmail) {
+      pushToast('error', 'Enter both name and email for the identity profile');
+      return;
+    }
+    const label = profLabel.trim() || userName;
+    const matchHosts = profHosts
+      .split(',')
+      .map((h) => h.trim().toLowerCase())
+      .filter(Boolean);
+    const profile: IdentityProfile = {
+      id: `prof-${Date.now()}`,
+      label,
+      userName,
+      userEmail,
+      matchHosts,
+    };
+    await updateSettings({ identityProfiles: [...settings.identityProfiles, profile] });
+    setProfLabel('');
+    setProfName('');
+    setProfEmail('');
+    setProfHosts('');
+    pushToast('success', `Added identity profile "${label}"`);
+  };
+
+  const handleDeleteProfile = async (id: string) => {
+    const next = settings.identityProfiles.filter((p) => p.id !== id);
+    await updateSettings({ identityProfiles: next });
+    pushToast('info', 'Removed identity profile');
   };
 
   return (
@@ -126,22 +164,49 @@ export function SettingsModal() {
             </div>
 
             {settings.autoFetchEnabled && (
-              <label className="field-label">
-                Auto-Fetch Interval (minutes)
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  className="input"
-                  style={{ width: 120 }}
-                  value={settings.autoFetchIntervalMinutes}
-                  onChange={(e) =>
-                    updateSettings({
-                      autoFetchIntervalMinutes: Math.max(1, Number(e.target.value) || 5),
-                    })
-                  }
-                />
-              </label>
+              <>
+                <label className="field-label">
+                  Auto-Fetch Interval (minutes)
+                  <input
+                    type="number"
+                    min={1}
+                    max={120}
+                    className="input"
+                    style={{ width: 120 }}
+                    value={settings.autoFetchIntervalMinutes}
+                    onChange={(e) =>
+                      updateSettings({
+                        autoFetchIntervalMinutes: Math.max(1, Number(e.target.value) || 5),
+                      })
+                    }
+                  />
+                </label>
+
+                <div
+                  className="toggle-row"
+                  onClick={() => updateSettings({ autoFetchSsh: !settings.autoFetchSsh })}
+                >
+                  <div>
+                    <div style={{ fontWeight: 540 }}>Include SSH remotes in background auto-fetch</div>
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      Keep off when using Bitwarden, 1Password, or hardware SSH agents to avoid unexpected approval popups.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings.autoFetchSsh}
+                    aria-label="Include SSH remotes in background auto-fetch"
+                    className={`toggle-switch ${settings.autoFetchSsh ? 'on' : ''}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      updateSettings({ autoFetchSsh: !settings.autoFetchSsh });
+                    }}
+                  >
+                    <span className="toggle-thumb" />
+                  </button>
+                </div>
+              </>
             )}
           </div>
 
@@ -203,11 +268,11 @@ export function SettingsModal() {
                   type="button"
                   className="btn btn-sm btn-ghost"
                   disabled={loadingAgents}
-                  onClick={loadSshAgents}
-                  title="Re-scan SSH agents"
+                  onClick={() => loadSshAgents(true)}
+                  title="Query loaded keys from SSH agents (may prompt vault unlock)"
                 >
                   <RefreshCw size={11} className={loadingAgents ? 'spin' : ''} />
-                  Refresh
+                  Check Keys
                 </button>
               </div>
               <select
@@ -219,20 +284,22 @@ export function SettingsModal() {
                   if (val === 'auto') {
                     setCustomMode(false);
                     await updateSettings({ sshAgentSocket: '' });
-                    loadSshAgents();
+                    loadSshAgents(false);
                   } else if (val === 'custom') {
                     setCustomMode(true);
                   } else {
                     setCustomMode(false);
                     await updateSettings({ sshAgentSocket: val });
-                    loadSshAgents();
+                    loadSshAgents(false);
                   }
                 }}
               >
                 <option value="auto">Auto (Login Shell / Detected Agents)</option>
                 {(sshEnv?.agents ?? []).map((a) => (
                   <option key={a.id} value={a.id}>
-                    {a.label} — {a.keyCount} key{a.keyCount === 1 ? '' : 's'} ({a.status === 'ready' ? 'ready' : a.status === 'empty' ? 'empty' : 'locked'})
+                    {a.status === 'detected'
+                      ? `${a.label} (${a.socketPath})`
+                      : `${a.label} — ${a.keyCount} key${a.keyCount === 1 ? '' : 's'} (${a.status === 'ready' ? 'ready' : a.status === 'empty' ? 'empty' : 'locked'})`}
                   </option>
                 ))}
                 <option value="custom">Custom socket path…</option>
@@ -268,13 +335,20 @@ export function SettingsModal() {
                       className={`badge ${
                         activeAgent.status === 'ready'
                           ? 'badge-success'
-                          : activeAgent.status === 'empty'
-                            ? 'badge-warning'
-                            : 'badge-danger'
+                          : activeAgent.status === 'detected'
+                            ? 'badge-neutral'
+                            : activeAgent.status === 'empty'
+                              ? 'badge-warning'
+                              : 'badge-danger'
                       }`}
                     >
-                      {activeAgent.keyCount} key{activeAgent.keyCount === 1 ? '' : 's'} ·{' '}
-                      {activeAgent.status === 'locked_or_unavailable' ? 'locked' : activeAgent.status}
+                      {activeAgent.status === 'detected'
+                        ? 'detected'
+                        : `${activeAgent.keyCount} key${activeAgent.keyCount === 1 ? '' : 's'} · ${
+                            activeAgent.status === 'locked_or_unavailable'
+                              ? 'locked'
+                              : activeAgent.status
+                          }`}
                     </span>
                   </div>
                   <div className="mono muted truncate" style={{ fontSize: 10.5 }}>
@@ -301,12 +375,120 @@ export function SettingsModal() {
             </div>
           </div>
 
+          {/* Saved Identity Profiles */}
+          <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
+            <div>
+              <div style={{ fontWeight: 540 }}>Saved Identity Profiles</div>
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                Quick-switch commit authors per repo and auto-match hosts on clone/init.
+              </div>
+            </div>
+
+            {settings.identityProfiles.length > 0 ? (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                {settings.identityProfiles.map((p) => (
+                  <div
+                    key={p.id}
+                    className="row-between"
+                    style={{
+                      padding: '6px 9px',
+                      borderRadius: 'var(--radius-sm)',
+                      background: 'var(--bg-elevated)',
+                      border: '1px solid var(--border-subtle)',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ minWidth: 0, display: 'flex', flexDirection: 'column', gap: 2 }}>
+                      <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
+                        <strong style={{ fontSize: 12 }}>{p.label}</strong>
+                        {p.matchHosts.map((h) => (
+                          <span key={h} className="badge badge-neutral mono" style={{ fontSize: 10 }}>
+                            {h}
+                          </span>
+                        ))}
+                      </div>
+                      <span className="muted mono truncate" style={{ fontSize: 11 }}>
+                        {p.userName} &lt;{p.userEmail}&gt;
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      title={`Delete ${p.label}`}
+                      aria-label={`Delete ${p.label}`}
+                      onClick={() => handleDeleteProfile(p.id)}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="muted" style={{ fontSize: 11.5 }}>
+                No saved profiles yet. Add one below or bind an identity from the top bar popover.
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: '1fr 1fr',
+                gap: 6,
+                paddingTop: 2,
+              }}
+            >
+              <input
+                className="input"
+                style={{ height: 28, fontSize: 12 }}
+                placeholder="Label (e.g. GitHub)"
+                aria-label="Profile label"
+                value={profLabel}
+                onChange={(e) => setProfLabel(e.target.value)}
+              />
+              <input
+                className="input"
+                style={{ height: 28, fontSize: 12 }}
+                placeholder="Name"
+                aria-label="Profile name"
+                value={profName}
+                onChange={(e) => setProfName(e.target.value)}
+              />
+              <input
+                className="input mono"
+                style={{ height: 28, fontSize: 12 }}
+                placeholder="Email"
+                aria-label="Profile email"
+                value={profEmail}
+                onChange={(e) => setProfEmail(e.target.value)}
+              />
+              <input
+                className="input mono"
+                style={{ height: 28, fontSize: 12 }}
+                placeholder="Auto-match hosts (e.g. github.com)"
+                aria-label="Profile auto-match hosts"
+                value={profHosts}
+                onChange={(e) => setProfHosts(e.target.value)}
+              />
+            </div>
+            <div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!profName.trim() || !profEmail.trim()}
+                onClick={handleAddProfile}
+              >
+                <Plus size={12} />
+                Add Profile
+              </button>
+            </div>
+          </div>
+
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
             <div className="row-between" style={{ gap: 10, flexWrap: 'wrap' }}>
               <div>
                 <div style={{ fontWeight: 540 }}>GitGud Updates</div>
                 <div className="muted" style={{ fontSize: 11.5 }}>
-                  Current version: v{updateInfo?.currentVersion ?? '0.1.2'}
+                  Current version: v{updateInfo?.currentVersion ?? '0.1.3'}
                   {updateInfo?.hasUpdate && ` · v${updateInfo.latestVersion} available`}
                 </div>
               </div>
