@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, GitBranch, GitMerge, Globe, Plus, Tag, Trash2, Upload } from 'lucide-react';
+import { ExternalLink, GitBranch, GitMerge, Globe, KeyRound, Plus, Tag, Trash2, Upload } from 'lucide-react';
 import { formatRelativeTime } from '../../lib/format';
 import { api, openExternalUrl } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
@@ -179,6 +179,31 @@ export function BranchesView() {
                   <div className="row-between">
                     <span className="mono" style={{ fontWeight: 600 }}>{r.name}</span>
                     <div className="row" style={{ gap: 4 }}>
+                      {(r.fetchUrl.startsWith('git@') || r.fetchUrl.startsWith('ssh://')) && (
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          style={{ width: 24, height: 24 }}
+                          title="Test SSH connection & account"
+                          onClick={async () => {
+                            try {
+                              const res = await api.testSshConnection(r.fetchUrl);
+                              pushToast(
+                                res.authenticated ? 'success' : 'error',
+                                res.authenticated
+                                  ? res.accountName
+                                    ? `SSH authenticated as ${res.accountName}`
+                                    : 'SSH authentication succeeded'
+                                  : res.message,
+                              );
+                            } catch (err) {
+                              pushToast('error', String(err));
+                            }
+                          }}
+                        >
+                          <KeyRound size={12} />
+                        </button>
+                      )}
                       {r.webUrl && (
                         <button
                           type="button"

@@ -22,6 +22,7 @@ export function ChangesView() {
     repos,
     activeRepoId,
     workingTree,
+    repoIdentity,
     refreshNonce,
     runRepoAction,
     askConfirm,
@@ -398,6 +399,24 @@ export function ChangesView() {
               Amend last commit
             </label>
           </div>
+          {repoIdentity && (
+            <div
+              className="row-between"
+              style={{
+                fontSize: 11,
+                color: repoIdentity.warnings.length > 0 ? 'var(--warning-text)' : 'var(--text-muted)',
+                gap: 6,
+              }}
+              title={repoIdentity.warnings.join('\n') || 'Author written into new commits'}
+            >
+              <span className="truncate mono">
+                {repoIdentity.userName ?? 'No name'} &lt;{repoIdentity.userEmail ?? 'no email'}&gt;
+              </span>
+              <span className={`badge ${repoIdentity.warnings.length > 0 ? 'badge-behind' : 'badge-neutral'}`} style={{ fontSize: 9.5 }}>
+                {repoIdentity.userEmailScope ?? 'unset'}
+              </span>
+            </div>
+          )}
           <div className="row" style={{ gap: 6 }}>
             <button
               type="button"

@@ -7,6 +7,7 @@ import type {
   CommandLogEntry,
   LayoutPreset,
   ModuleVisibility,
+  RepoIdentity,
   RepoSummary,
   RepoTab,
   ThemeMode,
@@ -41,6 +42,7 @@ interface AppStoreState {
   activeRepoId: string | null;
   activeTab: RepoTab;
   workingTree: WorkingTreeStatus | null;
+  repoIdentity: RepoIdentity | null;
   combinedActivity: ActivityData | null;
   refreshNonce: number;
 
@@ -61,6 +63,7 @@ interface AppStoreState {
   refreshSummaries: () => Promise<void>;
   refreshCombinedActivity: () => Promise<void>;
   refreshWorkingTree: (repoId?: string) => Promise<void>;
+  refreshIdentity: (repoId?: string) => Promise<void>;
   bumpRefresh: () => void;
 
   selectRepo: (repoId: string | null) => Promise<void>;
@@ -102,6 +105,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   preferredEditor: 'code',
   gitBinaryPath: 'git',
   checkUpdates: true,
+  sshAcceptNewHosts: true,
 };
 
 function applyThemeToDocument(theme: ThemeMode) {
@@ -130,6 +134,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   activeRepoId: null,
   activeTab: 'changes',
   workingTree: null,
+  repoIdentity: null,
   combinedActivity: null,
   refreshNonce: 0,
 
@@ -228,14 +233,36 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     }
   },
 
-  bumpRefresh: () => set((s) => ({ refreshNonce: s.refreshNonce + 1 })),
+  refreshIdentity: async (repoId) => {
+    const id = repoId ?? get().activeRepoId;
+    if (!id) {
+      set({ repoIdentity: null });
+      return;
+    }
+    try {
+      const identity = await api.getRepoIdentity(id);
+      if (get().activeRepoId === id) {
+        set({ repoIdentity: identity });
+      }
+    } catch {
+      // Keep previous identity silently if transient lookup fails
+    }
+  },
+
+  bumpRefresh: () => {
+    set((s) => ({ refreshNonce: s.refreshNonce + 1 }));
+    if (get().activeRepoId) {
+      get().refreshIdentity(get().activeRepoId!);
+    }
+  },
 
   selectRepo: async (repoId) => {
-    set({ activeRepoId: repoId, workingTree: null });
+    set({ activeRepoId: repoId, workingTree: null, repoIdentity: null });
     api.watchRepo(repoId).catch(() => {});
     if (repoId) {
       await get().refreshWorkingTree(repoId);
-      get().bumpRefresh();
+      get().refreshIdentity(repoId);
+      set((s) => ({ refreshNonce: s.refreshNonce + 1 }));
     } else {
       get().refreshSummaries();
       get().refreshCombinedActivity();

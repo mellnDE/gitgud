@@ -109,6 +109,29 @@ export function SettingsModal() {
                 </span>
               )}
             </label>
+            <div
+              className="toggle-row"
+              onClick={() => updateSettings({ sshAcceptNewHosts: !settings.sshAcceptNewHosts })}
+            >
+              <div>
+                <div style={{ fontWeight: 540 }}>Auto-trust new SSH host keys (accept-new)</div>
+                <div className="muted" style={{ fontSize: 11.5 }}>
+                  Fixes &ldquo;Host key verification failed&rdquo; on first SSH clone/push while still blocking changed keys
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={settings.sshAcceptNewHosts}
+                className={`toggle-switch ${settings.sshAcceptNewHosts ? 'on' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  updateSettings({ sshAcceptNewHosts: !settings.sshAcceptNewHosts });
+                }}
+              >
+                <span className="toggle-thumb" />
+              </button>
+            </div>
           </div>
 
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -116,7 +139,7 @@ export function SettingsModal() {
               <div>
                 <div style={{ fontWeight: 540 }}>GitGud Updates</div>
                 <div className="muted" style={{ fontSize: 11.5 }}>
-                  Current version: v{updateInfo?.currentVersion ?? '0.1.0'}
+                  Current version: v{updateInfo?.currentVersion ?? '0.1.1'}
                   {updateInfo?.hasUpdate && ` · v${updateInfo.latestVersion} available`}
                 </div>
               </div>

@@ -496,6 +496,181 @@ pub fn remote_url_to_web_url(url: &str) -> Option<String> {
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEndpoint {
+    pub transport: String,
+    pub host: Option<String>,
+    pub path: Option<String>,
+    pub ssh_user: Option<String>,
+    pub port: Option<u16>,
+}
+
+/// Parses a Git remote URL into transport, host, path, SSH user, and optional port.
+pub fn parse_remote_endpoint(url: &str) -> RemoteEndpoint {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return RemoteEndpoint {
+            transport: "none".to_string(),
+            host: None,
+            path: None,
+            ssh_user: None,
+            port: None,
+        };
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+    {
+        let transport = if trimmed.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        let (host_part, path_part) = match rest.split_once('/') {
+            Some((h, p)) => (h, Some(p.to_string())),
+            None => (rest, None),
+        };
+        let host = host_part
+            .rsplit_once('@')
+            .map(|(_, h)| h)
+            .unwrap_or(host_part);
+        return RemoteEndpoint {
+            transport: transport.to_string(),
+            host: (!host.is_empty()).then(|| host.to_string()),
+            path: path_part,
+            ssh_user: None,
+            port: None,
+        };
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("ssh://") {
+        let (authority, path_part) = match rest.split_once('/') {
+            Some((a, p)) => (a, Some(p.to_string())),
+            None => (rest, None),
+        };
+        let (ssh_user, host_port) = match authority.split_once('@') {
+            Some((u, h)) => (Some(u.to_string()), h),
+            None => (Some("git".to_string()), authority),
+        };
+        let (host, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => match p.parse::<u16>() {
+                Ok(num) => (h, Some(num)),
+                Err(_) => (host_port, None),
+            },
+            None => (host_port, None),
+        };
+        return RemoteEndpoint {
+            transport: "ssh".to_string(),
+            host: (!host.is_empty()).then(|| host.to_string()),
+            path: path_part,
+            ssh_user,
+            port,
+        };
+    }
+
+    // SCP-like SSH syntax: user@host:org/repo.git (excluding Windows drive paths like C:\...)
+    if let Some((user_host, path)) = trimmed.split_once(':') {
+        if let Some((user, host)) = user_host.split_once('@') {
+            if !user.is_empty() && !host.is_empty() && !user_host.contains('/') {
+                return RemoteEndpoint {
+                    transport: "ssh".to_string(),
+                    host: Some(host.to_string()),
+                    path: (!path.is_empty()).then(|| path.to_string()),
+                    ssh_user: Some(user.to_string()),
+                    port: None,
+                };
+            }
+        }
+    }
+
+    RemoteEndpoint {
+        transport: "local".to_string(),
+        host: None,
+        path: Some(trimmed.to_string()),
+        ssh_user: None,
+        port: None,
+    }
+}
+
+/// Parses output of `git config --show-scope --get <key>` into `(scope, value)`.
+pub fn parse_scoped_config(raw: &str) -> (Option<String>, Option<String>) {
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if trimmed.is_empty() {
+        return (None, None);
+    }
+    if let Some((scope, val)) = trimmed.split_once('\t') {
+        let v = val.trim();
+        let s = scope.trim();
+        return (
+            (!s.is_empty()).then(|| s.to_string()),
+            (!v.is_empty()).then(|| v.to_string()),
+        );
+    }
+    (None, Some(trimmed.trim().to_string()))
+}
+
+/// Extracts ONLY the `username=` field from `git credential fill` output.
+/// Passwords and tokens are intentionally discarded.
+pub fn parse_credential_fill_username(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        if let Some(val) = line.strip_prefix("username=") {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Parses standard SSH greeting banners from GitHub, GitLab, Gitea/Forgejo, and Bitbucket.
+pub fn parse_ssh_auth_banner(output: &str) -> (bool, Option<String>) {
+    let lower = output.to_ascii_lowercase();
+    for line in output.lines() {
+        let t = line.trim();
+        // Gitea / Forgejo: "Hi there, mellnDE! You've successfully authenticated..."
+        if let Some(rest) = t.strip_prefix("Hi there, ") {
+            if let Some(user) = rest.split('!').next() {
+                let u = user.trim();
+                if !u.is_empty() {
+                    return (true, Some(u.to_string()));
+                }
+            }
+        }
+        // GitHub: "Hi mellnDE! You've successfully authenticated, ..."
+        if let Some(rest) = t.strip_prefix("Hi ") {
+            if let Some(user) = rest.split('!').next() {
+                let u = user.trim();
+                if !u.is_empty() && !u.eq_ignore_ascii_case("there") {
+                    return (true, Some(u.to_string()));
+                }
+            }
+        }
+        // GitLab: "Welcome to GitLab, @mellnDE!"
+        if let Some(rest) = t.strip_prefix("Welcome to GitLab, ") {
+            if let Some(user) = rest.split('!').next() {
+                let u = user.trim().trim_start_matches('@');
+                if !u.is_empty() {
+                    return (true, Some(u.to_string()));
+                }
+            }
+        }
+        // Bitbucket: "authenticated via ssh key." / "logged in as <user>."
+        if let Some(rest) = t.strip_prefix("logged in as ") {
+            let u = rest.trim().trim_end_matches('.');
+            if !u.is_empty() {
+                return (true, Some(u.to_string()));
+            }
+        }
+    }
+
+    if lower.contains("successfully authenticated") || lower.contains("authenticated via ssh key") {
+        return (true, None);
+    }
+    (false, None)
+}
+
 /// Detects programming/config language name and chart color from a file path.
 pub fn detect_language(path: &str) -> Option<(&'static str, &'static str)> {
     let p = Path::new(path);

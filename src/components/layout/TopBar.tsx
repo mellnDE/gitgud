@@ -20,6 +20,7 @@ import { api, openExternalUrl, openFolderInOs } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { BranchInfo } from '../../types/git';
 import { CustomizeViewPopover } from './CustomizeViewPopover';
+import { IdentityPopover } from './IdentityPopover';
 
 export function TopBar() {
   const {
@@ -162,6 +163,8 @@ export function TopBar() {
                 </span>
               )}
             </button>
+
+            <IdentityPopover />
 
             <div className="topbar-divider" />
 

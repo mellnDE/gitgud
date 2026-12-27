@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react';
-import { FolderOpen, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, FolderOpen, KeyRound, X } from 'lucide-react';
 import { api, pickDirectory } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
-import type { DiscoveredRepo } from '../../types/git';
+import type { DiscoveredRepo, SshTestResult } from '../../types/git';
 
 export function AddRepoModal() {
   const {
@@ -30,6 +30,8 @@ export function AddRepoModal() {
   // Clone tab
   const [cloneUrl, setCloneUrl] = useState('');
   const [cloneDest, setCloneDest] = useState('');
+  const [testingSsh, setTestingSsh] = useState(false);
+  const [sshTestResult, setSshTestResult] = useState<SshTestResult | null>(null);
 
   // Init tab
   const [initPath, setInitPath] = useState('');
@@ -42,6 +44,7 @@ export function AddRepoModal() {
       setTab(addRepoInitialTab);
       setDiscovered([]);
       setSelectedPaths(new Set());
+      setSshTestResult(null);
     }
   }, [addRepoModalOpen, addRepoInitialTab]);
 
@@ -283,13 +286,65 @@ export function AddRepoModal() {
             <>
               <label className="field-label">
                 Remote Repository URL (HTTPS or SSH)
-                <input
-                  className="input"
-                  placeholder="git@github.com:user/repo.git or https://…"
-                  value={cloneUrl}
-                  onChange={(e) => setCloneUrl(e.target.value)}
-                />
+                <div className="row">
+                  <input
+                    className="input"
+                    style={{ flex: 1 }}
+                    placeholder="git@github.com:user/repo.git or https://…"
+                    value={cloneUrl}
+                    onChange={(e) => {
+                      setCloneUrl(e.target.value);
+                      setSshTestResult(null);
+                    }}
+                  />
+                  {(cloneUrl.trim().startsWith('git@') || cloneUrl.trim().startsWith('ssh://')) && (
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={testingSsh}
+                      onClick={async () => {
+                        setTestingSsh(true);
+                        try {
+                          const res = await api.testSshConnection(cloneUrl.trim());
+                          setSshTestResult(res);
+                        } catch (err) {
+                          pushToast('error', String(err));
+                        } finally {
+                          setTestingSsh(false);
+                        }
+                      }}
+                    >
+                      <KeyRound size={13} />
+                      {testingSsh ? 'Testing…' : 'Test SSH'}
+                    </button>
+                  )}
+                </div>
               </label>
+              {sshTestResult && (
+                <div
+                  style={{
+                    fontSize: 12,
+                    padding: '8px 10px',
+                    borderRadius: 'var(--radius-sm)',
+                    background: sshTestResult.authenticated ? 'var(--success-soft)' : 'var(--danger-soft)',
+                    color: sshTestResult.authenticated ? 'var(--success-text)' : 'var(--danger-text)',
+                    display: 'flex',
+                    alignItems: 'flex-start',
+                    gap: 8,
+                  }}
+                >
+                  {sshTestResult.authenticated ? (
+                    <CheckCircle2 size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  ) : (
+                    <AlertTriangle size={14} style={{ flexShrink: 0, marginTop: 1 }} />
+                  )}
+                  <span style={{ wordBreak: 'break-word' }}>
+                    {sshTestResult.authenticated && sshTestResult.accountName
+                      ? `Authenticated as ${sshTestResult.accountName} (${sshTestResult.host})`
+                      : sshTestResult.message}
+                  </span>
+                </div>
+              )}
               <label className="field-label">
                 Destination Folder
                 <div className="row">

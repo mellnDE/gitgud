@@ -348,8 +348,12 @@ impl Default for ModuleVisibility {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AppSettings {
     pub theme: String,
     pub layout_preset: String,
@@ -359,6 +363,8 @@ pub struct AppSettings {
     pub preferred_editor: String,
     pub git_binary_path: String,
     pub check_updates: bool,
+    #[serde(default = "default_true")]
+    pub ssh_accept_new_hosts: bool,
 }
 
 impl Default for AppSettings {
@@ -372,6 +378,7 @@ impl Default for AppSettings {
             preferred_editor: "code".to_string(),
             git_binary_path: "git".to_string(),
             check_updates: true,
+            ssh_accept_new_hosts: true,
         }
     }
 }
@@ -410,4 +417,32 @@ pub struct CustomCommandResult {
     pub duration_ms: u64,
     pub stdout: String,
     pub stderr: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoIdentity {
+    pub user_name: Option<String>,
+    pub user_email: Option<String>,
+    pub user_name_scope: Option<String>,
+    pub user_email_scope: Option<String>,
+    pub remote_name: Option<String>,
+    pub push_url: Option<String>,
+    pub transport: String,
+    pub remote_host: Option<String>,
+    pub credential_helper: Option<String>,
+    pub push_account: Option<String>,
+    pub ssh_identity_file: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTestResult {
+    pub host: String,
+    pub ssh_user: String,
+    pub authenticated: bool,
+    pub account_name: Option<String>,
+    pub message: String,
+    pub host_key_issue: bool,
 }

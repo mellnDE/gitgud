@@ -63,12 +63,13 @@ pub fn run() {
                 let mut last_run = Instant::now();
                 loop {
                     tokio::time::sleep(Duration::from_secs(15)).await;
-                    let (enabled, interval_mins, git_bin, repos) = {
+                    let (enabled, interval_mins, git_bin, ssh_accept_new, repos) = {
                         let guard = cfg_for_fetch.read().await;
                         (
                             guard.settings.auto_fetch_enabled,
                             guard.settings.auto_fetch_interval_minutes.max(1),
                             guard.settings.git_binary_path.clone(),
+                            guard.settings.ssh_accept_new_hosts,
                             guard.repos.clone(),
                         )
                     };
@@ -79,7 +80,11 @@ pub fn run() {
                         continue;
                     }
                     last_run = Instant::now();
-                    let runner = GitRunner::new(git_bin, Some(tx_for_fetch.clone()));
+                    let runner = GitRunner::with_options(
+                        git_bin,
+                        Some(tx_for_fetch.clone()),
+                        ssh_accept_new,
+                    );
                     for repo in repos {
                         if std::path::Path::new(&repo.path).exists() {
                             let _ = operations::fetch_repo(&runner, &repo).await;
@@ -156,6 +161,9 @@ pub fn run() {
             commands::get_combined_activity,
             commands::get_repo_analytics,
             commands::run_custom_git_command,
+            commands::get_repo_identity,
+            commands::set_repo_identity,
+            commands::test_ssh_connection,
             commands::detect_git_version,
             commands::open_in_editor,
             commands::open_in_terminal,

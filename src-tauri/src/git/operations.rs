@@ -2,21 +2,24 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::process::Command as StdCommand;
+use std::process::{Command as StdCommand, Stdio};
+use std::time::Duration;
 
 use chrono::Utc;
+use tokio::process::Command as TokioCommand;
 
 use crate::git::parsers::{
     build_single_hunk_patch, build_untracked_diff, compute_activity, detect_language,
-    parse_blame_porcelain, parse_commit_log, parse_status_porcelain_v2_z, parse_unified_diff,
+    parse_blame_porcelain, parse_commit_log, parse_credential_fill_username, parse_remote_endpoint,
+    parse_scoped_config, parse_ssh_auth_banner, parse_status_porcelain_v2_z, parse_unified_diff,
     remote_url_to_web_url,
 };
 use crate::git::runner::{parse_shell_args, GitRunner};
 use crate::models::{
     ActivityCommitBrief, ActivityData, AnalyticsData, AppError, BlameLine, BranchInfo,
     CommitDetail, CommitEntry, CommitFileStat, ContributorStat, CustomCommandResult, DiffResult,
-    DiscoveredRepo, HotspotStat, LanguageStat, RefBadge, RemoteInfo, RepoSummary, StashEntry,
-    TagInfo, TrackedRepo, WorkingTreeStatus,
+    DiscoveredRepo, HotspotStat, LanguageStat, RefBadge, RemoteInfo, RepoIdentity, RepoSummary,
+    SshTestResult, StashEntry, TagInfo, TrackedRepo, WorkingTreeStatus,
 };
 
 pub fn ensure_safe_relative_path(repo_root: &Path, rel: &str) -> Result<PathBuf, AppError> {
@@ -2103,4 +2106,401 @@ pub fn open_in_terminal(path: &str) -> Result<(), AppError> {
             "No supported terminal emulator found on PATH".to_string(),
         ))
     }
+}
+
+async fn resolve_active_push_remote(runner: &GitRunner, root: &Path) -> Option<(String, String)> {
+    let branch = runner
+        .run_silent(root, &["symbolic-ref", "--short", "HEAD"], None, &[0, 128])
+        .await
+        .ok()
+        .and_then(|o| {
+            let s = o.stdout.trim().to_string();
+            (o.exit_code == 0 && !s.is_empty()).then_some(s)
+        });
+
+    let mut candidate_remote: Option<String> = None;
+    if let Some(b) = &branch {
+        for key in [
+            format!("branch.{b}.pushRemote"),
+            format!("branch.{b}.remote"),
+        ] {
+            if let Ok(o) = runner
+                .run_silent(root, &["config", "--get", &key], None, &[0, 1])
+                .await
+            {
+                let val = o.stdout.trim().to_string();
+                if o.exit_code == 0 && !val.is_empty() && val != "." {
+                    candidate_remote = Some(val);
+                    break;
+                }
+            }
+        }
+    }
+
+    let remotes_out = runner
+        .run_silent(root, &["remote"], None, &[0, 128])
+        .await
+        .ok()?;
+    let remotes: Vec<String> = remotes_out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    if remotes.is_empty() {
+        return None;
+    }
+
+    let chosen = candidate_remote
+        .filter(|c| remotes.iter().any(|r| r == c))
+        .or_else(|| remotes.iter().find(|r| r.as_str() == "origin").cloned())
+        .unwrap_or_else(|| remotes[0].clone());
+
+    let url_out = runner
+        .run_silent(
+            root,
+            &["remote", "get-url", "--push", &chosen],
+            None,
+            &[0, 2],
+        )
+        .await
+        .ok()?;
+    let url = url_out.stdout.trim().to_string();
+    if url_out.exit_code != 0 || url.is_empty() {
+        return None;
+    }
+    Some((chosen, url))
+}
+
+fn expand_tilde(path_str: &str) -> PathBuf {
+    if let Some(rest) = path_str.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path_str)
+}
+
+async fn detect_ssh_identity_file(host: &str) -> Option<String> {
+    let mut cmd = TokioCommand::new("ssh");
+    cmd.args(["-G", host])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(2), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut first_candidate: Option<String> = None;
+    for line in text.lines() {
+        if let Some(val) = line.strip_prefix("identityfile ") {
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if first_candidate.is_none() {
+                first_candidate = Some(trimmed.to_string());
+            }
+            if expand_tilde(trimmed).exists() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    first_candidate
+}
+
+pub async fn get_repo_identity(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<RepoIdentity, AppError> {
+    let root = Path::new(&repo.path);
+    let name_out = runner
+        .run_silent(
+            root,
+            &["config", "--show-scope", "--get", "user.name"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+    let email_out = runner
+        .run_silent(
+            root,
+            &["config", "--show-scope", "--get", "user.email"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+
+    let (user_name_scope, user_name) = if name_out.exit_code == 0 {
+        parse_scoped_config(&name_out.stdout)
+    } else {
+        (None, None)
+    };
+    let (user_email_scope, user_email) = if email_out.exit_code == 0 {
+        parse_scoped_config(&email_out.stdout)
+    } else {
+        (None, None)
+    };
+
+    let (remote_name, push_url) = match resolve_active_push_remote(runner, root).await {
+        Some((n, u)) => (Some(n), Some(u)),
+        None => (None, None),
+    };
+
+    let endpoint = push_url
+        .as_deref()
+        .map(parse_remote_endpoint)
+        .unwrap_or_else(|| parse_remote_endpoint(""));
+
+    let mut credential_helper: Option<String> = None;
+    let mut push_account: Option<String> = None;
+    let mut ssh_identity_file: Option<String> = None;
+
+    if endpoint.transport == "https" || endpoint.transport == "http" {
+        if let Ok(helper_out) = runner
+            .run_silent(
+                root,
+                &["config", "--get-all", "credential.helper"],
+                None,
+                &[0, 1],
+            )
+            .await
+        {
+            if helper_out.exit_code == 0 {
+                credential_helper = helper_out
+                    .stdout
+                    .lines()
+                    .map(str::trim)
+                    .rfind(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+            }
+        }
+        if let Some(host) = &endpoint.host {
+            let mut req = format!("protocol={}\nhost={host}\n", endpoint.transport);
+            if let Some(path) = &endpoint.path {
+                req.push_str(&format!("path={path}\n"));
+            }
+            req.push('\n');
+
+            if let Ok(Ok(cred_out)) = tokio::time::timeout(
+                Duration::from_secs(3),
+                runner.run_silent(
+                    root,
+                    &["credential", "fill"],
+                    Some(req.as_bytes()),
+                    &[0, 1, 128],
+                ),
+            )
+            .await
+            {
+                if cred_out.exit_code == 0 {
+                    push_account = parse_credential_fill_username(&cred_out.stdout);
+                }
+            }
+        }
+    } else if endpoint.transport == "ssh" {
+        if let Some(host) = &endpoint.host {
+            ssh_identity_file = detect_ssh_identity_file(host).await;
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if user_email.is_none() {
+        warnings.push(
+            "No Git commit email is configured. Commits may fail or miss your profile.".to_string(),
+        );
+    } else if let Some(email) = &user_email {
+        let lower = email.to_ascii_lowercase();
+        if lower.ends_with(".local") || lower.ends_with(".lan") {
+            warnings.push(format!(
+                "Commit email \"{email}\" looks like a local machine address. Git hosts link commits by email, so it may not appear under your online account."
+            ));
+        }
+    }
+    if user_name.is_none() {
+        warnings.push("No Git commit author name is configured.".to_string());
+    }
+    if let (Some(acct), Some(name), Some(email)) = (&push_account, &user_name, &user_email) {
+        let acct_l = acct.to_ascii_lowercase();
+        if acct_l != "x-access-token"
+            && acct_l != "git"
+            && acct_l != "oauth2"
+            && !name.to_ascii_lowercase().contains(&acct_l)
+            && !email.to_ascii_lowercase().contains(&acct_l)
+        {
+            warnings.push(format!(
+                "HTTPS push account \"{acct}\" differs from commit author \"{name} <{email}>\". Commits are attributed by email on Git hosts."
+            ));
+        }
+    }
+
+    Ok(RepoIdentity {
+        user_name,
+        user_email,
+        user_name_scope,
+        user_email_scope,
+        remote_name,
+        push_url,
+        transport: endpoint.transport,
+        remote_host: endpoint.host,
+        credential_helper,
+        push_account,
+        ssh_identity_file,
+        warnings,
+    })
+}
+
+pub async fn set_repo_identity(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    user_name: &str,
+    user_email: &str,
+    scope: &str,
+) -> Result<RepoIdentity, AppError> {
+    let scope = scope.trim();
+    if scope != "local" && scope != "global" {
+        return Err(AppError::InvalidInput(
+            "Scope must be 'local' or 'global'".to_string(),
+        ));
+    }
+
+    let root = Path::new(&repo.path);
+    let name = user_name.trim();
+    let email = user_email.trim();
+    let scope_flag = if scope == "global" {
+        "--global"
+    } else {
+        "--local"
+    };
+
+    if scope == "global" && (name.is_empty() || email.is_empty()) {
+        return Err(AppError::InvalidInput(
+            "Global author name and email cannot be empty".to_string(),
+        ));
+    }
+
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    for (key, val) in [("user.name", name), ("user.email", email)] {
+        if val.is_empty() {
+            // Unset local override (exit code 5 means key was not present)
+            runner
+                .run_allow_codes(
+                    root,
+                    meta,
+                    &["config", scope_flag, "--unset", key],
+                    None,
+                    &[0, 5],
+                )
+                .await?;
+        } else {
+            runner
+                .run(root, meta, &["config", scope_flag, key, val], None)
+                .await?;
+        }
+    }
+
+    get_repo_identity(runner, repo).await
+}
+
+pub async fn test_ssh_connection(
+    remote_url: &str,
+    accept_new_hosts: bool,
+) -> Result<SshTestResult, AppError> {
+    let trimmed = remote_url.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Enter an SSH remote URL or host first".to_string(),
+        ));
+    }
+
+    let ep = parse_remote_endpoint(trimmed);
+    let (ssh_user, host, port) = if ep.transport == "ssh" {
+        (
+            ep.ssh_user.unwrap_or_else(|| "git".to_string()),
+            ep.host.ok_or_else(|| {
+                AppError::InvalidInput("Could not parse SSH host from remote URL".to_string())
+            })?,
+            ep.port,
+        )
+    } else if !trimmed.contains("://") && !trimmed.contains('/') && !trimmed.contains(' ') {
+        if let Some((u, h)) = trimmed.split_once('@') {
+            (u.to_string(), h.to_string(), None)
+        } else {
+            ("git".to_string(), trimmed.to_string(), None)
+        }
+    } else {
+        return Err(AppError::InvalidInput(
+            "Remote URL does not use SSH (expected git@host:user/repo.git or ssh://...)"
+                .to_string(),
+        ));
+    };
+
+    let target = format!("{ssh_user}@{host}");
+    let mut cmd = TokioCommand::new("ssh");
+    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8"]);
+    if accept_new_hosts {
+        cmd.args(["-o", "StrictHostKeyChecking=accept-new"]);
+    }
+    if let Some(p) = port {
+        cmd.args(["-p", &p.to_string()]);
+    }
+    cmd.arg(&target)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await
+        .map_err(|_| AppError::Network(format!("SSH connection to {target} timed out")))?
+        .map_err(|e| AppError::Git(format!("Failed to execute ssh: {e}")))?;
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = format!("{stdout}\n{stderr}").trim().to_string();
+
+    let (authenticated, account_name) = parse_ssh_auth_banner(&combined);
+    let host_key_issue = combined.contains("Host key verification failed");
+    let first_line = combined
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("Warning: Permanently added"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string();
+
+    let message = if !first_line.is_empty() {
+        first_line
+    } else if authenticated {
+        "SSH authentication succeeded.".to_string()
+    } else {
+        format!(
+            "SSH exited with code {}",
+            output.status.code().unwrap_or(-1)
+        )
+    };
+
+    Ok(SshTestResult {
+        host,
+        ssh_user,
+        authenticated,
+        account_name,
+        message,
+        host_key_issue,
+    })
 }

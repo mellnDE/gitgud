@@ -14,7 +14,9 @@ import type {
   DiscoveredRepo,
   HeatmapDay,
   RemoteInfo,
+  RepoIdentity,
   RepoSummary,
+  SshTestResult,
   StashEntry,
   TagInfo,
   TrackedRepo,
@@ -70,6 +72,40 @@ let mockConfig: AppConfig = {
     preferredEditor: 'code',
     gitBinaryPath: 'git',
     checkUpdates: true,
+    sshAcceptNewHosts: true,
+  },
+};
+
+const mockIdentities: Record<string, RepoIdentity> = {
+  'repo-gitgud': {
+    userName: 'mellnDE',
+    userEmail: 'dev@mellnde.dev',
+    userNameScope: 'global',
+    userEmailScope: 'global',
+    remoteName: 'origin',
+    pushUrl: 'git@github.com:mellnDE/gitgud.git',
+    transport: 'ssh',
+    remoteHost: 'github.com',
+    credentialHelper: null,
+    pushAccount: null,
+    sshIdentityFile: '~/.ssh/id_ed25519',
+    warnings: [],
+  },
+  'repo-api': {
+    userName: 'Marlon',
+    userEmail: 'marlon@macbook.local',
+    userNameScope: 'local',
+    userEmailScope: 'local',
+    remoteName: 'origin',
+    pushUrl: 'https://github.com/mellnDE/cloud-api.git',
+    transport: 'https',
+    remoteHost: 'github.com',
+    credentialHelper: 'osxkeychain',
+    pushAccount: 'mellnDE',
+    sshIdentityFile: null,
+    warnings: [
+      'Commit email "marlon@macbook.local" looks like a local machine address. Git hosts link commits by email, so it may not appear under your online account.',
+    ],
   },
 };
 
@@ -981,6 +1017,41 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
         stderr: '',
       } as CustomCommandResult as T;
     }
+    case 'get_repo_identity': {
+      const id = String(args.repoId);
+      const found = mockIdentities[id] ?? mockIdentities['repo-gitgud'];
+      return structuredClone(found) as T;
+    }
+    case 'set_repo_identity': {
+      const id = String(args.repoId);
+      const cur = mockIdentities[id] ?? { ...mockIdentities['repo-gitgud'] };
+      const name = String(args.userName || '').trim();
+      const email = String(args.userEmail || '').trim();
+      const scope = String(args.scope || 'local');
+      cur.userName = name || 'mellnDE';
+      cur.userEmail = email || 'dev@mellnde.dev';
+      cur.userNameScope = scope;
+      cur.userEmailScope = scope;
+      cur.warnings = cur.userEmail.endsWith('.local')
+        ? [`Commit email "${cur.userEmail}" looks like a local machine address.`]
+        : [];
+      mockIdentities[id] = cur;
+      emitLog(id, `git config --${scope} user.name "${cur.userName}" & user.email "${cur.userEmail}"`);
+      return structuredClone(cur) as T;
+    }
+    case 'test_ssh_connection': {
+      const url = String(args.remoteUrl || '');
+      const host = url.includes('@') ? url.split('@')[1].split(/[:/]/)[0] : url || 'github.com';
+      const result: SshTestResult = {
+        host,
+        sshUser: 'git',
+        authenticated: true,
+        accountName: 'mellnDE',
+        message: `Hi mellnDE! You've successfully authenticated, but ${host} does not provide shell access.`,
+        hostKeyIssue: false,
+      };
+      return result as T;
+    }
     case 'detect_git_version':
       return 'git version 2.56.1 (preview)' as T;
     case 'open_in_editor':
@@ -989,8 +1060,8 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return undefined as T;
     case 'check_for_updates':
       return {
-        currentVersion: '0.1.0',
-        latestVersion: '0.1.0',
+        currentVersion: '0.1.1',
+        latestVersion: '0.1.1',
         hasUpdate: false,
         releaseUrl: 'https://github.com/mellnDE/gitgud/releases/latest',
         releaseNotes: '',

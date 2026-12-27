@@ -17,7 +17,9 @@ import type {
   DiffResult,
   DiscoveredRepo,
   RemoteInfo,
+  RepoIdentity,
   RepoSummary,
+  SshTestResult,
   StashEntry,
   TagInfo,
   TrackedRepo,
@@ -201,6 +203,10 @@ export const api = {
   getRepoAnalytics: (repoId: string) => call<AnalyticsData>('get_repo_analytics', { repoId }),
   runCustomGitCommand: (repoId: string, rawArgs: string) =>
     call<CustomCommandResult>('run_custom_git_command', { repoId, rawArgs }),
+  getRepoIdentity: (repoId: string) => call<RepoIdentity>('get_repo_identity', { repoId }),
+  setRepoIdentity: (repoId: string, userName: string, userEmail: string, scope: 'local' | 'global') =>
+    call<RepoIdentity>('set_repo_identity', { repoId, userName, userEmail, scope }),
+  testSshConnection: (remoteUrl: string) => call<SshTestResult>('test_ssh_connection', { remoteUrl }),
   detectGitVersion: () => call<string>('detect_git_version'),
   openInEditor: (path: string) => call<void>('open_in_editor', { path }),
   openInTerminal: (path: string) => call<void>('open_in_terminal', { path }),

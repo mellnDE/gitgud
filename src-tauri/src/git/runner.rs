@@ -24,10 +24,15 @@ pub struct GitOutput {
 pub struct GitRunner {
     git_bin: String,
     log_tx: Option<broadcast::Sender<CommandLogEntry>>,
+    ssh_accept_new_hosts: bool,
 }
 
 impl GitRunner {
-    pub fn new(git_bin: String, log_tx: Option<broadcast::Sender<CommandLogEntry>>) -> Self {
+    pub fn with_options(
+        git_bin: String,
+        log_tx: Option<broadcast::Sender<CommandLogEntry>>,
+        ssh_accept_new_hosts: bool,
+    ) -> Self {
         let bin = if git_bin.trim().is_empty() {
             "git".to_string()
         } else {
@@ -36,6 +41,7 @@ impl GitRunner {
         Self {
             git_bin: bin,
             log_tx,
+            ssh_accept_new_hosts,
         }
     }
 
@@ -58,7 +64,62 @@ impl GitRunner {
         stdin_data: Option<&[u8]>,
         allowed_codes: &[i32],
     ) -> Result<GitOutput, AppError> {
+        self.exec_internal(cwd, repo_meta, args, stdin_data, allowed_codes, true)
+            .await
+    }
+
+    /// Runs git without emitting to the live command log broadcast channel.
+    /// Must be used for sensitive helpers such as `git credential fill`.
+    pub async fn run_silent(
+        &self,
+        cwd: &Path,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        allowed_codes: &[i32],
+    ) -> Result<GitOutput, AppError> {
+        self.exec_internal(cwd, None, args, stdin_data, allowed_codes, false)
+            .await
+    }
+
+    async fn has_custom_ssh_command(&self, cwd: &Path) -> bool {
+        if std::env::var_os("GIT_SSH_COMMAND").is_some() || std::env::var_os("GIT_SSH").is_some() {
+            return true;
+        }
+        let mut cmd = Command::new(&self.git_bin);
+        cmd.current_dir(cwd)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .args(["config", "--get", "core.sshCommand"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        match cmd.output().await {
+            Ok(out) => {
+                out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+            }
+            Err(_) => false,
+        }
+    }
+
+    async fn exec_internal(
+        &self,
+        cwd: &Path,
+        repo_meta: Option<(&str, &str)>,
+        args: &[&str],
+        stdin_data: Option<&[u8]>,
+        allowed_codes: &[i32],
+        emit_log: bool,
+    ) -> Result<GitOutput, AppError> {
         let started = Instant::now();
+        let inject_ssh_tofu = emit_log
+            && self.ssh_accept_new_hosts
+            && is_network_git_cmd(args)
+            && !self.has_custom_ssh_command(cwd).await;
 
         let mut cmd = Command::new(&self.git_bin);
         cmd.current_dir(cwd)
@@ -69,10 +130,14 @@ impl GitRunner {
             .arg("-c")
             .arg("color.ui=never")
             .arg("-c")
-            .arg("core.pager=cat")
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .arg("core.pager=cat");
+
+        if inject_ssh_tofu {
+            cmd.arg("-c")
+                .arg("core.sshCommand=ssh -o StrictHostKeyChecking=accept-new -o BatchMode=yes");
+        }
+
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
         if stdin_data.is_some() {
             cmd.stdin(Stdio::piped());
@@ -107,29 +172,36 @@ impl GitRunner {
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
 
         let display_cmd = format_command_display(args);
-        if let Some(tx) = &self.log_tx {
-            let entry = CommandLogEntry {
-                id: Uuid::new_v4().to_string(),
-                timestamp: Utc::now().timestamp(),
-                repo_id: repo_meta.map(|(id, _)| id.to_string()),
-                repo_name: repo_meta.map(|(_, name)| name.to_string()),
-                command: display_cmd.clone(),
-                exit_code,
-                duration_ms,
-                stdout: truncate_utf8(&stdout, MAX_LOG_OUTPUT_BYTES),
-                stderr: truncate_utf8(&stderr, MAX_LOG_OUTPUT_BYTES),
-            };
-            let _ = tx.send(entry);
+        if emit_log {
+            if let Some(tx) = &self.log_tx {
+                let entry = CommandLogEntry {
+                    id: Uuid::new_v4().to_string(),
+                    timestamp: Utc::now().timestamp(),
+                    repo_id: repo_meta.map(|(id, _)| id.to_string()),
+                    repo_name: repo_meta.map(|(_, name)| name.to_string()),
+                    command: display_cmd.clone(),
+                    exit_code,
+                    duration_ms,
+                    stdout: truncate_utf8(&stdout, MAX_LOG_OUTPUT_BYTES),
+                    stderr: truncate_utf8(&stderr, MAX_LOG_OUTPUT_BYTES),
+                };
+                let _ = tx.send(entry);
+            }
         }
 
         if !allowed_codes.contains(&exit_code) {
-            let msg = if !stderr.trim().is_empty() {
+            let mut msg = if !stderr.trim().is_empty() {
                 stderr.trim().to_string()
             } else if !stdout.trim().is_empty() {
                 stdout.trim().to_string()
             } else {
                 format!("Command exited with code {exit_code}: {display_cmd}")
             };
+            if msg.contains("Host key verification failed") {
+                msg.push_str(
+                    "\n\nHint: Run \"ssh -T git@<host>\" in Terminal or use \"Test SSH\" in GitGud. If the server key changed, remove the old entry from ~/.ssh/known_hosts.",
+                );
+            }
             return Err(AppError::Git(msg));
         }
 
@@ -140,6 +212,13 @@ impl GitRunner {
             duration_ms,
         })
     }
+}
+
+fn is_network_git_cmd(args: &[&str]) -> bool {
+    matches!(
+        args.first().copied(),
+        Some("clone" | "fetch" | "pull" | "push" | "ls-remote")
+    )
 }
 
 fn format_command_display(args: &[&str]) -> String {

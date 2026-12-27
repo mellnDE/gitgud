@@ -8,10 +8,11 @@ use tempfile::TempDir;
 use crate::git::operations;
 use crate::git::parsers::{
     build_single_hunk_patch, compute_activity, detect_language, parse_blame_porcelain,
-    parse_commit_log, parse_status_porcelain_v2_z, parse_unified_diff, remote_url_to_web_url,
+    parse_commit_log, parse_credential_fill_username, parse_remote_endpoint, parse_scoped_config,
+    parse_ssh_auth_banner, parse_status_porcelain_v2_z, parse_unified_diff, remote_url_to_web_url,
 };
 use crate::git::runner::{parse_shell_args, GitRunner};
-use crate::models::{ActivityCommitBrief, RefBadge, TrackedRepo};
+use crate::models::{ActivityCommitBrief, AppSettings, RefBadge, TrackedRepo};
 
 #[test]
 fn test_parse_status_v2_full() {
@@ -225,7 +226,7 @@ async fn test_end_to_end_git_workflow_and_conflicts() {
     fs::create_dir_all(&bare_path).unwrap();
     fs::create_dir_all(&work_path).unwrap();
 
-    let runner = GitRunner::new("git".to_string(), None);
+    let runner = GitRunner::with_options("git".to_string(), None, true);
     runner
         .run(&bare_path, None, &["init", "--bare", "-b", "main"], None)
         .await
@@ -391,4 +392,132 @@ async fn test_end_to_end_git_workflow_and_conflicts() {
     let final_wt = operations::get_working_tree(&runner, &repo).await.unwrap();
     assert_eq!(final_wt.merge_state, "none");
     assert!(final_wt.conflicts.is_empty());
+}
+
+#[test]
+fn test_parse_remote_endpoint_and_identity_helpers() {
+    let https = parse_remote_endpoint("https://github.com/mellnDE/gitgud.git");
+    assert_eq!(https.transport, "https");
+    assert_eq!(https.host.as_deref(), Some("github.com"));
+    assert_eq!(https.path.as_deref(), Some("mellnDE/gitgud.git"));
+
+    let scp = parse_remote_endpoint("git@github.com:mellnDE/gitgud.git");
+    assert_eq!(scp.transport, "ssh");
+    assert_eq!(scp.ssh_user.as_deref(), Some("git"));
+    assert_eq!(scp.host.as_deref(), Some("github.com"));
+    assert_eq!(scp.port, None);
+
+    let ssh_port = parse_remote_endpoint("ssh://git@gitea.example.com:2222/org/repo.git");
+    assert_eq!(ssh_port.transport, "ssh");
+    assert_eq!(ssh_port.ssh_user.as_deref(), Some("git"));
+    assert_eq!(ssh_port.host.as_deref(), Some("gitea.example.com"));
+    assert_eq!(ssh_port.port, Some(2222));
+
+    let local = parse_remote_endpoint("/tmp/origin.git");
+    assert_eq!(local.transport, "local");
+
+    assert_eq!(
+        parse_scoped_config("local\tAlice Dev\n"),
+        (Some("local".to_string()), Some("Alice Dev".to_string()))
+    );
+    assert_eq!(
+        parse_credential_fill_username(
+            "protocol=https\nhost=github.com\nusername=mellnDE\npassword=super-secret\n"
+        ),
+        Some("mellnDE".to_string())
+    );
+    assert_eq!(
+        parse_ssh_auth_banner("Hi mellnDE! You've successfully authenticated, but GitHub does not provide shell access."),
+        (true, Some("mellnDE".to_string()))
+    );
+    assert_eq!(
+        parse_ssh_auth_banner("Welcome to GitLab, @marlon!"),
+        (true, Some("marlon".to_string()))
+    );
+    assert_eq!(
+        parse_ssh_auth_banner("Hi there, octocat! You've successfully authenticated with the key."),
+        (true, Some("octocat".to_string()))
+    );
+    assert_eq!(
+        parse_ssh_auth_banner("Host key verification failed."),
+        (false, None)
+    );
+
+    // Ensure v0.1.0 config JSON without sshAcceptNewHosts deserializes cleanly defaulting to true.
+    let legacy_json = r#"{
+        "theme": "dark",
+        "layoutPreset": "standard",
+        "visibility": {
+            "graph": true,
+            "activity": true,
+            "branches": true,
+            "stashes": true,
+            "files": false,
+            "analytics": false,
+            "commandLog": true,
+            "dashboardHeatmap": true,
+            "dashboardAheadBehind": true,
+            "dashboardQuickActions": true,
+            "dashboardPaths": true
+        },
+        "autoFetchEnabled": true,
+        "autoFetchIntervalMinutes": 5,
+        "preferredEditor": "code",
+        "gitBinaryPath": "git",
+        "checkUpdates": true
+    }"#;
+    let parsed: AppSettings = serde_json::from_str(legacy_json).unwrap();
+    assert!(parsed.ssh_accept_new_hosts);
+}
+
+#[tokio::test]
+async fn test_repo_identity_get_set_and_unset_local() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    let runner = GitRunner::with_options("git".to_string(), None, true);
+    setup_repo_with_identity(&runner, dir).await;
+    runner
+        .run(
+            dir,
+            None,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "git@github.com:mellnDE/gitgud.git",
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let repo = TrackedRepo {
+        id: "id-test".into(),
+        name: "gitgud".into(),
+        path: dir.to_string_lossy().to_string(),
+        pinned: false,
+        color: "#3b82f6".into(),
+        added_at: 0,
+    };
+
+    let initial = operations::get_repo_identity(&runner, &repo).await.unwrap();
+    assert_eq!(initial.transport, "ssh");
+    assert_eq!(initial.remote_host.as_deref(), Some("github.com"));
+    assert_eq!(initial.user_name.as_deref(), Some("Test Dev"));
+    assert_eq!(initial.user_name_scope.as_deref(), Some("local"));
+
+    let updated =
+        operations::set_repo_identity(&runner, &repo, "mellnDE", "marlon@macbook.local", "local")
+            .await
+            .unwrap();
+    assert_eq!(updated.user_name.as_deref(), Some("mellnDE"));
+    assert_eq!(updated.user_email.as_deref(), Some("marlon@macbook.local"));
+    assert!(!updated.warnings.is_empty());
+
+    // Clear local override cleanly
+    let cleared = operations::set_repo_identity(&runner, &repo, "", "", "local")
+        .await
+        .unwrap();
+    // Either inherits global or becomes None; should succeed without error
+    let _ = cleared.user_name;
 }

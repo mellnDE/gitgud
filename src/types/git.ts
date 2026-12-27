@@ -266,6 +266,7 @@ export interface AppSettings {
   preferredEditor: string;
   gitBinaryPath: string;
   checkUpdates: boolean;
+  sshAcceptNewHosts: boolean;
 }
 
 export interface AppConfig {
@@ -294,4 +295,28 @@ export interface CustomCommandResult {
   durationMs: number;
   stdout: string;
   stderr: string;
+}
+
+export interface RepoIdentity {
+  userName: string | null;
+  userEmail: string | null;
+  userNameScope: string | null;
+  userEmailScope: string | null;
+  remoteName: string | null;
+  pushUrl: string | null;
+  transport: 'https' | 'http' | 'ssh' | 'local' | 'none' | string;
+  remoteHost: string | null;
+  credentialHelper: string | null;
+  pushAccount: string | null;
+  sshIdentityFile: string | null;
+  warnings: string[];
+}
+
+export interface SshTestResult {
+  host: string;
+  sshUser: string;
+  authenticated: boolean;
+  accountName: string | null;
+  message: string;
+  hostKeyIssue: boolean;
 }

@@ -13,7 +13,8 @@ use crate::git::runner::GitRunner;
 use crate::models::{
     ActivityData, AnalyticsData, AppConfig, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CustomCommandResult, DiffResult, DiscoveredRepo,
-    RemoteInfo, RepoSummary, StashEntry, TagInfo, TrackedRepo, UpdateInfo, WorkingTreeStatus,
+    RemoteInfo, RepoIdentity, RepoSummary, SshTestResult, StashEntry, TagInfo, TrackedRepo,
+    UpdateInfo, WorkingTreeStatus,
 };
 use crate::store::ConfigStore;
 use crate::updater;
@@ -32,8 +33,12 @@ pub struct AppState {
 
 impl AppState {
     pub async fn runner(&self) -> GitRunner {
-        let git_bin = self.config.read().await.settings.git_binary_path.clone();
-        GitRunner::new(git_bin, Some(self.log_tx.clone()))
+        let guard = self.config.read().await;
+        GitRunner::with_options(
+            guard.settings.git_binary_path.clone(),
+            Some(self.log_tx.clone()),
+            guard.settings.ssh_accept_new_hosts,
+        )
     }
 
     pub async fn find_repo(&self, repo_id: &str) -> Result<TrackedRepo, AppError> {
@@ -861,6 +866,38 @@ pub async fn open_in_editor(state: State<'_, AppState>, path: String) -> Result<
 #[tauri::command]
 pub async fn open_in_terminal(path: String) -> Result<(), AppError> {
     operations::open_in_terminal(&path)
+}
+
+#[tauri::command]
+pub async fn get_repo_identity(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<RepoIdentity, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let runner = state.runner().await;
+    operations::get_repo_identity(&runner, &repo).await
+}
+
+#[tauri::command]
+pub async fn set_repo_identity(
+    state: State<'_, AppState>,
+    repo_id: String,
+    user_name: String,
+    user_email: String,
+    scope: String,
+) -> Result<RepoIdentity, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let runner = state.runner().await;
+    operations::set_repo_identity(&runner, &repo, &user_name, &user_email, &scope).await
+}
+
+#[tauri::command]
+pub async fn test_ssh_connection(
+    state: State<'_, AppState>,
+    remote_url: String,
+) -> Result<SshTestResult, AppError> {
+    let accept_new = state.config.read().await.settings.ssh_accept_new_hosts;
+    operations::test_ssh_connection(&remote_url, accept_new).await
 }
 
 #[tauri::command]
