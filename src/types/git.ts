@@ -1,0 +1,297 @@
+export interface TrackedRepo {
+  id: string;
+  name: string;
+  path: string;
+  pinned: boolean;
+  color: string;
+  addedAt: number;
+}
+
+export interface RepoSummary {
+  id: string;
+  name: string;
+  path: string;
+  exists: boolean;
+  branch: string;
+  isDetached: boolean;
+  headOid: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  stagedCount: number;
+  unstagedCount: number;
+  untrackedCount: number;
+  conflictCount: number;
+  lastCommitMessage: string | null;
+  lastCommitAuthor: string | null;
+  lastCommitTime: number | null;
+  mergeState: 'none' | 'merge' | 'rebase' | 'cherry-pick' | 'revert' | string;
+  error: string | null;
+}
+
+export interface FileChange {
+  path: string;
+  origPath: string | null;
+  status: string;
+  staged: boolean;
+  unstaged: boolean;
+  isUntracked: boolean;
+  isConflict: boolean;
+}
+
+export interface WorkingTreeStatus {
+  repoId: string;
+  branch: string;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  mergeState: string;
+  staged: FileChange[];
+  unstaged: FileChange[];
+  conflicts: FileChange[];
+}
+
+export interface DiffLine {
+  kind: 'context' | 'add' | 'del' | 'meta' | string;
+  oldLineNo: number | null;
+  newLineNo: number | null;
+  content: string;
+}
+
+export interface DiffHunk {
+  index: number;
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+}
+
+export interface DiffResult {
+  filePath: string;
+  isBinary: boolean;
+  hunks: DiffHunk[];
+  rawHeader: string;
+}
+
+export interface RefBadge {
+  name: string;
+  kind: 'head' | 'local' | 'remote' | 'tag' | string;
+}
+
+export interface CommitEntry {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  authorName: string;
+  authorEmail: string;
+  timestamp: number;
+  subject: string;
+  refs: RefBadge[];
+}
+
+export interface CommitFileStat {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+}
+
+export interface CommitDetail {
+  sha: string;
+  shortSha: string;
+  parents: string[];
+  authorName: string;
+  authorEmail: string;
+  timestamp: number;
+  subject: string;
+  body: string;
+  refs: RefBadge[];
+  files: CommitFileStat[];
+}
+
+export interface BranchInfo {
+  name: string;
+  isCurrent: boolean;
+  isRemote: boolean;
+  remoteName: string | null;
+  upstream: string | null;
+  ahead: number;
+  behind: number;
+  lastCommitSha: string;
+  lastCommitSubject: string;
+  lastCommitTime: number;
+}
+
+export interface RemoteInfo {
+  name: string;
+  fetchUrl: string;
+  pushUrl: string;
+  webUrl: string | null;
+}
+
+export interface TagInfo {
+  name: string;
+  targetSha: string;
+  message: string;
+  timestamp: number;
+  isAnnotated: boolean;
+}
+
+export interface StashEntry {
+  index: number;
+  reference: string;
+  branch: string;
+  message: string;
+  timestamp: number;
+}
+
+export interface HeatmapDay {
+  date: string;
+  count: number;
+  repos: string[];
+}
+
+export interface TimelineBucket {
+  label: string;
+  count: number;
+}
+
+export interface ActivityCommitBrief {
+  sha: string;
+  shortSha: string;
+  repoId: string;
+  repoName: string;
+  author: string;
+  subject: string;
+  timestamp: number;
+}
+
+export interface ActivityData {
+  totalCommits: number;
+  currentStreak: number;
+  longestStreak: number;
+  mostActiveWeekday: string;
+  activeReposCount: number;
+  heatmap: HeatmapDay[];
+  daily: TimelineBucket[];
+  weekly: TimelineBucket[];
+  monthly: TimelineBucket[];
+  commitsByDate: Record<string, ActivityCommitBrief[]>;
+}
+
+export interface BlameLine {
+  lineNumber: number;
+  sha: string;
+  shortSha: string;
+  author: string;
+  timestamp: number;
+  content: string;
+}
+
+export interface ContributorStat {
+  name: string;
+  email: string;
+  commits: number;
+  percentage: number;
+  firstCommit: number;
+  lastCommit: number;
+}
+
+export interface LanguageStat {
+  language: string;
+  color: string;
+  files: number;
+  bytes: number;
+  percentage: number;
+}
+
+export interface HotspotStat {
+  path: string;
+  touches: number;
+}
+
+export interface AnalyticsData {
+  contributors: ContributorStat[];
+  languages: LanguageStat[];
+  hotspots: HotspotStat[];
+  totalTrackedFiles: number;
+  totalCommitsSampled: number;
+}
+
+export interface CommandLogEntry {
+  id: string;
+  timestamp: number;
+  repoId: string | null;
+  repoName: string | null;
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+}
+
+export interface ModuleVisibility {
+  graph: boolean;
+  activity: boolean;
+  branches: boolean;
+  stashes: boolean;
+  files: boolean;
+  analytics: boolean;
+  commandLog: boolean;
+  dashboardHeatmap: boolean;
+  dashboardAheadBehind: boolean;
+  dashboardQuickActions: boolean;
+  dashboardPaths: boolean;
+}
+
+export type ThemeMode = 'dark' | 'light' | 'system';
+export type LayoutPreset = 'minimal' | 'standard' | 'power' | 'custom';
+export type RepoTab =
+  | 'changes'
+  | 'graph'
+  | 'activity'
+  | 'branches'
+  | 'stashes'
+  | 'files'
+  | 'analytics';
+
+export interface AppSettings {
+  theme: ThemeMode;
+  layoutPreset: LayoutPreset;
+  visibility: ModuleVisibility;
+  autoFetchEnabled: boolean;
+  autoFetchIntervalMinutes: number;
+  preferredEditor: string;
+  gitBinaryPath: string;
+  checkUpdates: boolean;
+}
+
+export interface AppConfig {
+  repos: TrackedRepo[];
+  settings: AppSettings;
+}
+
+export interface DiscoveredRepo {
+  path: string;
+  name: string;
+  branch: string;
+  alreadyTracked: boolean;
+}
+
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+}
+
+export interface CustomCommandResult {
+  command: string;
+  exitCode: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+}

@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and release (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    name: Prepare Draft Release
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.prep.outputs.release_id }}
+      tag: ${{ steps.prep.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create or reuse draft release
+        id: prep
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          EXISTING_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq ".[] | select(.tag_name==\"${TAG}\") | .id" | head -n1 || true)"
+          if [ -n "${EXISTING_ID}" ]; then
+            echo "Reusing existing release ID ${EXISTING_ID} for ${TAG}"
+            echo "release_id=${EXISTING_ID}" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          cat <<'EOF' > /tmp/release-notes.md
+          ### Downloads
+
+          | Platform | Architecture | Installer |
+          | --- | --- | --- |
+          | **macOS** | Apple Silicon (`aarch64`) | `GitGud_*_aarch64.dmg` |
+          | **macOS** | Intel (`x86_64`) | `GitGud_*_x64.dmg` |
+          | **Windows** | 64-bit (`x64`) | `GitGud_*_x64-setup.exe` / `GitGud_*_x64_en-US.msi` |
+          | **Linux** | 64-bit (`x64`) | `.AppImage` / `.deb` / `.rpm` |
+
+          ### Unsigned Build Notes
+
+          - **macOS Gatekeeper**: After moving `GitGud.app` to `/Applications`, run once: `xattr -cr /Applications/GitGud.app`
+          - **Windows SmartScreen**: Click **More info** → **Run anyway** if prompted.
+          EOF
+
+          gh release create "${TAG}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft \
+            --title "GitGud ${TAG}" \
+            --notes-file /tmp/release-notes.md \
+            --generate-notes
+
+          RELEASE_ID="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=50" --jq ".[] | select(.tag_name==\"${TAG}\") | .id" | head -n1)"
+          if [ -z "${RELEASE_ID}" ]; then
+            echo "Failed to resolve release_id for ${TAG}" >&2
+            exit 1
+          fi
+          echo "release_id=${RELEASE_ID}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.label }})
+    needs: create-release
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS Apple Silicon (arm64)
+            platform: macos-latest
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin
+          - label: macOS Intel (x64)
+            platform: macos-latest
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin
+          - label: Windows (x64)
+            platform: windows-latest
+            target: x86_64-pc-windows-msvc
+            args: ''
+          - label: Linux (x64)
+            platform: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            args: ''
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libssl-dev \
+            libxdo-dev \
+            patchelf \
+            pkg-config \
+            rpm
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.platform }}-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build and upload Tauri release bundles
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.create-release.outputs.release_id }}
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: false
+          retryAttempts: 2
+          args: ${{ matrix.args }}
+
+  publish-release:
+    name: Publish Release
+    needs: [create-release, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish draft release atomically
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag }}
+        run: |
+          gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" --draft=false
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json tagName,url,assets

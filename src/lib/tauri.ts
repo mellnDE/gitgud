@@ -1,0 +1,208 @@
+import { invoke } from '@tauri-apps/api/core';
+import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { getInitialMockLogs, mockInvoke, setMockLogListener } from './mockBackend';
+import type {
+  ActivityData,
+  AnalyticsData,
+  AppConfig,
+  AppSettings,
+  BlameLine,
+  BranchInfo,
+  CommandLogEntry,
+  CommitDetail,
+  CommitEntry,
+  CustomCommandResult,
+  DiffResult,
+  DiscoveredRepo,
+  RemoteInfo,
+  RepoSummary,
+  StashEntry,
+  TagInfo,
+  TrackedRepo,
+  UpdateInfo,
+  WorkingTreeStatus,
+} from '../types/git';
+
+export function isTauri(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+async function call<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (isTauri()) {
+    return invoke<T>(cmd, args);
+  }
+  return mockInvoke<T>(cmd, args);
+}
+
+export async function pickDirectory(title = 'Select Repository Folder'): Promise<string | null> {
+  if (isTauri()) {
+    const selected = await openDialog({ directory: true, multiple: false, title });
+    return typeof selected === 'string' ? selected : null;
+  }
+  return window.prompt(title, '/Users/dev/projects/my-repo');
+}
+
+export async function openExternalUrl(url: string): Promise<void> {
+  if (isTauri()) {
+    await openUrl(url);
+  } else {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
+export async function openFolderInOs(path: string): Promise<void> {
+  if (isTauri()) {
+    await openPath(path);
+  } else {
+    await call('open_in_editor', { path });
+  }
+}
+
+export async function subscribeEvents(handlers: {
+  onLog: (entry: CommandLogEntry) => void;
+  onRepoFsChanged: (repoId: string) => void;
+  onAutoFetchCompleted: () => void;
+}): Promise<() => void> {
+  if (!isTauri()) {
+    getInitialMockLogs().forEach(handlers.onLog);
+    setMockLogListener(handlers.onLog);
+    return () => setMockLogListener(null);
+  }
+  const unlisteners: UnlistenFn[] = [];
+  unlisteners.push(
+    await listen<CommandLogEntry>('git-command-log', (e) => handlers.onLog(e.payload)),
+  );
+  unlisteners.push(
+    await listen<{ repoId: string }>('repo-fs-changed', (e) =>
+      handlers.onRepoFsChanged(e.payload.repoId),
+    ),
+  );
+  unlisteners.push(await listen('auto-fetch-completed', () => handlers.onAutoFetchCompleted()));
+  return () => unlisteners.forEach((u) => u());
+}
+
+export const api = {
+  getConfig: () => call<AppConfig>('get_config'),
+  updateSettings: (settings: AppSettings) => call<AppSettings>('update_settings', { settings }),
+  listRepoSummaries: () => call<RepoSummary[]>('list_repo_summaries'),
+  addRepo: (path: string, customName?: string) => call<TrackedRepo>('add_repo', { path, customName }),
+  removeRepo: (repoId: string) => call<void>('remove_repo', { repoId }),
+  togglePinRepo: (repoId: string) => call<TrackedRepo>('toggle_pin_repo', { repoId }),
+  renameTrackedRepo: (repoId: string, newName: string) =>
+    call<TrackedRepo>('rename_tracked_repo', { repoId, newName }),
+  scanDirectory: (rootPath: string, maxDepth = 3) =>
+    call<DiscoveredRepo[]>('scan_directory', { rootPath, maxDepth }),
+  cloneRepository: (url: string, destPath: string, customName?: string) =>
+    call<TrackedRepo>('clone_repository', { url, destPath, customName }),
+  initRepository: (params: {
+    path: string;
+    defaultBranch?: string;
+    remoteName?: string;
+    remoteUrl?: string;
+    customName?: string;
+  }) => call<TrackedRepo>('init_repository', params),
+  watchRepo: (repoId: string | null) => call<void>('watch_repo', { repoId }),
+  getWorkingTree: (repoId: string) => call<WorkingTreeStatus>('get_working_tree', { repoId }),
+  getFileDiff: (repoId: string, filePath: string, staged: boolean, isUntracked: boolean) =>
+    call<DiffResult>('get_file_diff', { repoId, filePath, staged, isUntracked }),
+  stageFiles: (repoId: string, paths: string[]) => call<void>('stage_files', { repoId, paths }),
+  stageAll: (repoId: string) => call<void>('stage_all', { repoId }),
+  unstageFiles: (repoId: string, paths: string[]) => call<void>('unstage_files', { repoId, paths }),
+  unstageAll: (repoId: string) => call<void>('unstage_all', { repoId }),
+  discardFiles: (repoId: string, paths: string[], isUntracked: boolean) =>
+    call<void>('discard_files', { repoId, paths, isUntracked }),
+  applyHunkAction: (
+    repoId: string,
+    filePath: string,
+    hunkIndex: number,
+    mode: 'stage' | 'unstage' | 'discard',
+  ) => call<void>('apply_hunk_action', { repoId, filePath, hunkIndex, mode }),
+  appendGitignore: (repoId: string, pattern: string) =>
+    call<void>('append_gitignore', { repoId, pattern }),
+  commitChanges: (repoId: string, message: string, amend: boolean) =>
+    call<string>('commit_changes', { repoId, message, amend }),
+  getLastCommitMessage: (repoId: string) => call<string>('get_last_commit_message', { repoId }),
+  resolveConflict: (
+    repoId: string,
+    filePath: string,
+    strategy: 'ours' | 'theirs' | 'mark_resolved',
+  ) => call<void>('resolve_conflict', { repoId, filePath, strategy }),
+  continueOperation: (repoId: string) => call<void>('continue_operation', { repoId }),
+  abortOperation: (repoId: string) => call<void>('abort_operation', { repoId }),
+  fetchRepo: (repoId: string) => call<void>('fetch_repo', { repoId }),
+  fetchAllRepos: () => call<string[]>('fetch_all_repos'),
+  pullRepo: (repoId: string, rebase = false) => call<string>('pull_repo', { repoId, rebase }),
+  pushRepo: (repoId: string, setUpstream = false, forceWithLease = false) =>
+    call<string>('push_repo', { repoId, setUpstream, forceWithLease }),
+  listRemotes: (repoId: string) => call<RemoteInfo[]>('list_remotes', { repoId }),
+  addRemote: (repoId: string, name: string, url: string) =>
+    call<void>('add_remote', { repoId, name, url }),
+  setRemoteUrl: (repoId: string, name: string, url: string) =>
+    call<void>('set_remote_url', { repoId, name, url }),
+  removeRemote: (repoId: string, name: string) => call<void>('remove_remote', { repoId, name }),
+  listBranches: (repoId: string) => call<BranchInfo[]>('list_branches', { repoId }),
+  checkoutBranch: (repoId: string, name: string, trackRemote?: string) =>
+    call<void>('checkout_branch', { repoId, name, trackRemote }),
+  createBranch: (repoId: string, name: string, startPoint?: string, checkout = true) =>
+    call<void>('create_branch', { repoId, name, startPoint, checkout }),
+  deleteBranch: (
+    repoId: string,
+    name: string,
+    force = false,
+    isRemote = false,
+    remoteName?: string,
+  ) => call<void>('delete_branch', { repoId, name, force, isRemote, remoteName }),
+  renameBranch: (repoId: string, oldName: string, newName: string) =>
+    call<void>('rename_branch', { repoId, oldName, newName }),
+  mergeBranch: (repoId: string, source: string) => call<string>('merge_branch', { repoId, source }),
+  rebaseBranch: (repoId: string, onto: string) => call<string>('rebase_branch', { repoId, onto }),
+  listTags: (repoId: string) => call<TagInfo[]>('list_tags', { repoId }),
+  createTag: (repoId: string, name: string, target?: string, message?: string) =>
+    call<void>('create_tag', { repoId, name, target, message }),
+  deleteTag: (repoId: string, name: string, deleteRemote = false) =>
+    call<void>('delete_tag', { repoId, name, deleteRemote }),
+  pushTag: (repoId: string, name: string, remote = 'origin') =>
+    call<void>('push_tag', { repoId, name, remote }),
+  getCommitGraph: (
+    repoId: string,
+    limit = 100,
+    skip = 0,
+    branchFilter?: string,
+    search?: string,
+  ) => call<CommitEntry[]>('get_commit_graph', { repoId, limit, skip, branchFilter, search }),
+  getCommitDetail: (repoId: string, sha: string) =>
+    call<CommitDetail>('get_commit_detail', { repoId, sha }),
+  getCommitFileDiff: (repoId: string, sha: string, filePath: string) =>
+    call<DiffResult>('get_commit_file_diff', { repoId, sha, filePath }),
+  cherryPick: (repoId: string, sha: string) => call<void>('cherry_pick', { repoId, sha }),
+  revertCommit: (repoId: string, sha: string) => call<void>('revert_commit', { repoId, sha }),
+  resetToCommit: (repoId: string, sha: string, mode: 'soft' | 'mixed' | 'hard') =>
+    call<void>('reset_to_commit', { repoId, sha, mode }),
+  listStashes: (repoId: string) => call<StashEntry[]>('list_stashes', { repoId }),
+  createStash: (repoId: string, message?: string, includeUntracked = true) =>
+    call<void>('create_stash', { repoId, message, includeUntracked }),
+  getStashDiff: (repoId: string, stashRef: string) =>
+    call<DiffResult>('get_stash_diff', { repoId, stashRef }),
+  applyStash: (repoId: string, stashRef: string) =>
+    call<void>('apply_stash', { repoId, stashRef }),
+  popStash: (repoId: string, stashRef: string) => call<void>('pop_stash', { repoId, stashRef }),
+  dropStash: (repoId: string, stashRef: string) => call<void>('drop_stash', { repoId, stashRef }),
+  branchFromStash: (repoId: string, stashRef: string, branchName: string) =>
+    call<void>('branch_from_stash', { repoId, stashRef, branchName }),
+  listTrackedFiles: (repoId: string) => call<string[]>('list_tracked_files', { repoId }),
+  getFileHistory: (repoId: string, filePath: string, limit = 80) =>
+    call<CommitEntry[]>('get_file_history', { repoId, filePath, limit }),
+  getFileBlame: (repoId: string, filePath: string) =>
+    call<BlameLine[]>('get_file_blame', { repoId, filePath }),
+  getRepoActivity: (repoId: string) => call<ActivityData>('get_repo_activity', { repoId }),
+  getCombinedActivity: () => call<ActivityData>('get_combined_activity'),
+  getRepoAnalytics: (repoId: string) => call<AnalyticsData>('get_repo_analytics', { repoId }),
+  runCustomGitCommand: (repoId: string, rawArgs: string) =>
+    call<CustomCommandResult>('run_custom_git_command', { repoId, rawArgs }),
+  detectGitVersion: () => call<string>('detect_git_version'),
+  openInEditor: (path: string) => call<void>('open_in_editor', { path }),
+  openInTerminal: (path: string) => call<void>('open_in_terminal', { path }),
+  checkForUpdates: () => call<UpdateInfo>('check_for_updates'),
+};

@@ -1,0 +1,166 @@
+mod commands;
+mod git;
+mod models;
+mod store;
+mod updater;
+mod watcher;
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use tauri::{Emitter, Manager};
+use tokio::sync::{broadcast, RwLock};
+
+use crate::commands::AppState;
+use crate::git::operations;
+use crate::git::runner::GitRunner;
+use crate::models::CommandLogEntry;
+use crate::store::ConfigStore;
+use crate::watcher::RepoWatcher;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let config_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("gitgud"));
+            let store = Arc::new(ConfigStore::new(config_dir)?);
+            let initial_cfg = store.load();
+            let config = Arc::new(RwLock::new(initial_cfg));
+            let (log_tx, mut log_rx) = broadcast::channel::<CommandLogEntry>(256);
+
+            let state = AppState {
+                config: Arc::clone(&config),
+                store,
+                log_tx: log_tx.clone(),
+                watcher: RepoWatcher::new(),
+            };
+            app.manage(state);
+
+            // Forward git command logs to frontend
+            let handle_for_logs = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    match log_rx.recv().await {
+                        Ok(entry) => {
+                            let _ = handle_for_logs.emit("git-command-log", &entry);
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            });
+
+            // Background auto-fetch scheduler
+            let handle_for_fetch = app.handle().clone();
+            let cfg_for_fetch = Arc::clone(&config);
+            let tx_for_fetch = log_tx.clone();
+            tauri::async_runtime::spawn(async move {
+                let mut last_run = Instant::now();
+                loop {
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    let (enabled, interval_mins, git_bin, repos) = {
+                        let guard = cfg_for_fetch.read().await;
+                        (
+                            guard.settings.auto_fetch_enabled,
+                            guard.settings.auto_fetch_interval_minutes.max(1),
+                            guard.settings.git_binary_path.clone(),
+                            guard.repos.clone(),
+                        )
+                    };
+                    if !enabled || repos.is_empty() {
+                        continue;
+                    }
+                    if last_run.elapsed() < Duration::from_secs(interval_mins * 60) {
+                        continue;
+                    }
+                    last_run = Instant::now();
+                    let runner = GitRunner::new(git_bin, Some(tx_for_fetch.clone()));
+                    for repo in repos {
+                        if std::path::Path::new(&repo.path).exists() {
+                            let _ = operations::fetch_repo(&runner, &repo).await;
+                        }
+                    }
+                    let _ = handle_for_fetch.emit("auto-fetch-completed", ());
+                }
+            });
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::get_config,
+            commands::update_settings,
+            commands::list_repo_summaries,
+            commands::add_repo,
+            commands::remove_repo,
+            commands::toggle_pin_repo,
+            commands::rename_tracked_repo,
+            commands::scan_directory,
+            commands::clone_repository,
+            commands::init_repository,
+            commands::watch_repo,
+            commands::get_working_tree,
+            commands::get_file_diff,
+            commands::stage_files,
+            commands::stage_all,
+            commands::unstage_files,
+            commands::unstage_all,
+            commands::discard_files,
+            commands::apply_hunk_action,
+            commands::append_gitignore,
+            commands::commit_changes,
+            commands::get_last_commit_message,
+            commands::resolve_conflict,
+            commands::continue_operation,
+            commands::abort_operation,
+            commands::fetch_repo,
+            commands::fetch_all_repos,
+            commands::pull_repo,
+            commands::push_repo,
+            commands::list_remotes,
+            commands::add_remote,
+            commands::set_remote_url,
+            commands::remove_remote,
+            commands::list_branches,
+            commands::checkout_branch,
+            commands::create_branch,
+            commands::delete_branch,
+            commands::rename_branch,
+            commands::merge_branch,
+            commands::rebase_branch,
+            commands::list_tags,
+            commands::create_tag,
+            commands::delete_tag,
+            commands::push_tag,
+            commands::get_commit_graph,
+            commands::get_commit_detail,
+            commands::get_commit_file_diff,
+            commands::cherry_pick,
+            commands::revert_commit,
+            commands::reset_to_commit,
+            commands::list_stashes,
+            commands::create_stash,
+            commands::get_stash_diff,
+            commands::apply_stash,
+            commands::pop_stash,
+            commands::drop_stash,
+            commands::branch_from_stash,
+            commands::list_tracked_files,
+            commands::get_file_history,
+            commands::get_file_blame,
+            commands::get_repo_activity,
+            commands::get_combined_activity,
+            commands::get_repo_analytics,
+            commands::run_custom_git_command,
+            commands::detect_git_version,
+            commands::open_in_editor,
+            commands::open_in_terminal,
+            commands::check_for_updates,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running GitGud application");
+}

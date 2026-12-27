@@ -1,0 +1,2106 @@
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command as StdCommand;
+
+use chrono::Utc;
+
+use crate::git::parsers::{
+    build_single_hunk_patch, build_untracked_diff, compute_activity, detect_language,
+    parse_blame_porcelain, parse_commit_log, parse_status_porcelain_v2_z, parse_unified_diff,
+    remote_url_to_web_url,
+};
+use crate::git::runner::{parse_shell_args, GitRunner};
+use crate::models::{
+    ActivityCommitBrief, ActivityData, AnalyticsData, AppError, BlameLine, BranchInfo,
+    CommitDetail, CommitEntry, CommitFileStat, ContributorStat, CustomCommandResult, DiffResult,
+    DiscoveredRepo, HotspotStat, LanguageStat, RefBadge, RemoteInfo, RepoSummary, StashEntry,
+    TagInfo, TrackedRepo, WorkingTreeStatus,
+};
+
+pub fn ensure_safe_relative_path(repo_root: &Path, rel: &str) -> Result<PathBuf, AppError> {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return Err(AppError::InvalidPath(
+            "Absolute paths are not allowed inside repository operations".to_string(),
+        ));
+    }
+    for comp in p.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(AppError::InvalidPath(
+                "Parent traversal ('..') is not allowed".to_string(),
+            ));
+        }
+    }
+    Ok(repo_root.join(p))
+}
+
+pub fn detect_merge_state(repo_path: &Path) -> String {
+    let git_dir = resolve_git_dir(repo_path);
+    if git_dir.join("rebase-merge").exists() || git_dir.join("rebase-apply").exists() {
+        "rebase".to_string()
+    } else if git_dir.join("MERGE_HEAD").exists() {
+        "merge".to_string()
+    } else if git_dir.join("CHERRY_PICK_HEAD").exists() {
+        "cherry-pick".to_string()
+    } else if git_dir.join("REVERT_HEAD").exists() {
+        "revert".to_string()
+    } else {
+        "none".to_string()
+    }
+}
+
+pub fn resolve_git_dir(repo_path: &Path) -> PathBuf {
+    let dot_git = repo_path.join(".git");
+    if dot_git.is_file() {
+        if let Ok(content) = fs::read_to_string(&dot_git) {
+            if let Some(rest) = content.trim().strip_prefix("gitdir:") {
+                let p = PathBuf::from(rest.trim());
+                if p.is_absolute() {
+                    return p;
+                }
+                return repo_path.join(p);
+            }
+        }
+    }
+    dot_git
+}
+
+pub async fn validate_repo(runner: &GitRunner, path: &Path) -> Result<String, AppError> {
+    if !path.exists() || !path.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Directory does not exist: {}",
+            path.display()
+        )));
+    }
+    let out = runner
+        .run(path, None, &["rev-parse", "--show-toplevel"], None)
+        .await
+        .map_err(|_| {
+            AppError::InvalidPath("Selected folder is not a Git repository".to_string())
+        })?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub async fn scan_directory_for_repos(
+    runner: &GitRunner,
+    root: &Path,
+    max_depth: usize,
+    tracked_paths: &HashSet<String>,
+) -> Result<Vec<DiscoveredRepo>, AppError> {
+    if !root.exists() || !root.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Directory does not exist: {}",
+            root.display()
+        )));
+    }
+
+    let mut found_paths = Vec::new();
+    collect_git_dirs(root, 0, max_depth, &mut found_paths);
+    found_paths.sort();
+
+    let mut repos = Vec::new();
+    for p in found_paths {
+        let canonical = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        let path_str = canonical.to_string_lossy().to_string();
+        let name = canonical
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("repo")
+            .to_string();
+        let branch = runner
+            .run_allow_codes(
+                &canonical,
+                None,
+                &["symbolic-ref", "--short", "HEAD"],
+                None,
+                &[0, 128],
+            )
+            .await
+            .ok()
+            .and_then(|o| {
+                let s = o.stdout.trim().to_string();
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(s)
+                }
+            })
+            .unwrap_or_else(|| "HEAD".to_string());
+
+        let already_tracked = tracked_paths.contains(&path_str)
+            || tracked_paths.contains(&p.to_string_lossy().to_string());
+
+        repos.push(DiscoveredRepo {
+            path: path_str,
+            name,
+            branch,
+            already_tracked,
+        });
+    }
+
+    Ok(repos)
+}
+
+fn collect_git_dirs(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > max_depth {
+        return;
+    }
+    if dir.join(".git").exists() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if matches!(
+            name.as_str(),
+            ".git" | "node_modules" | "target" | ".next" | "dist" | "build" | ".venv" | "venv"
+        ) || name.starts_with('.')
+        {
+            continue;
+        }
+        collect_git_dirs(&path, depth + 1, max_depth, out);
+    }
+}
+
+pub async fn clone_repo(
+    runner: &GitRunner,
+    url: &str,
+    dest_dir: &Path,
+) -> Result<String, AppError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Remote URL cannot be empty".to_string(),
+        ));
+    }
+    let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let dest_str = dest_dir.to_string_lossy().to_string();
+    runner
+        .run(parent, None, &["clone", "--", url, &dest_str], None)
+        .await?;
+    let canonical = fs::canonicalize(dest_dir).unwrap_or_else(|_| dest_dir.to_path_buf());
+    Ok(canonical.to_string_lossy().to_string())
+}
+
+pub async fn init_repo(
+    runner: &GitRunner,
+    path: &Path,
+    default_branch: Option<&str>,
+    remote_name: Option<&str>,
+    remote_url: Option<&str>,
+) -> Result<String, AppError> {
+    fs::create_dir_all(path)?;
+    let branch = default_branch
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("main");
+    let init_res = runner
+        .run_allow_codes(path, None, &["init", "-b", branch], None, &[0, 129])
+        .await?;
+    if init_res.exit_code != 0 {
+        runner.run(path, None, &["init"], None).await?;
+    }
+    if let (Some(name), Some(url)) = (remote_name, remote_url) {
+        let name = name.trim();
+        let url = url.trim();
+        if !name.is_empty() && !url.is_empty() {
+            runner
+                .run(path, None, &["remote", "add", name, url], None)
+                .await?;
+        }
+    }
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    Ok(canonical.to_string_lossy().to_string())
+}
+
+pub async fn get_repo_summary(runner: &GitRunner, repo: &TrackedRepo) -> RepoSummary {
+    let path = Path::new(&repo.path);
+    if !path.exists() || !path.is_dir() {
+        return RepoSummary {
+            id: repo.id.clone(),
+            name: repo.name.clone(),
+            path: repo.path.clone(),
+            exists: false,
+            branch: "—".to_string(),
+            is_detached: false,
+            head_oid: None,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            staged_count: 0,
+            unstaged_count: 0,
+            untracked_count: 0,
+            conflict_count: 0,
+            last_commit_message: None,
+            last_commit_author: None,
+            last_commit_time: None,
+            merge_state: "none".to_string(),
+            error: Some("Folder not found on disk".to_string()),
+        };
+    }
+
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    let status_res = runner
+        .run(
+            path,
+            meta,
+            &["status", "--porcelain=v2", "--branch", "-z"],
+            None,
+        )
+        .await;
+
+    let parsed = match status_res {
+        Ok(out) => parse_status_porcelain_v2_z(&out.stdout),
+        Err(e) => {
+            return RepoSummary {
+                id: repo.id.clone(),
+                name: repo.name.clone(),
+                path: repo.path.clone(),
+                exists: true,
+                branch: "—".to_string(),
+                is_detached: false,
+                head_oid: None,
+                upstream: None,
+                ahead: 0,
+                behind: 0,
+                staged_count: 0,
+                unstaged_count: 0,
+                untracked_count: 0,
+                conflict_count: 0,
+                last_commit_message: None,
+                last_commit_author: None,
+                last_commit_time: None,
+                merge_state: "none".to_string(),
+                error: Some(e.to_string()),
+            };
+        }
+    };
+
+    let untracked_count = parsed.unstaged.iter().filter(|f| f.is_untracked).count();
+    let unstaged_tracked_count = parsed.unstaged.len() - untracked_count;
+
+    let (last_commit_message, last_commit_author, last_commit_time) = if parsed.head_oid.is_some() {
+        match runner
+            .run_allow_codes(
+                path,
+                None,
+                &["log", "-n", "1", "--format=%s%x1f%an%x1f%at"],
+                None,
+                &[0, 128],
+            )
+            .await
+        {
+            Ok(out) if out.exit_code == 0 => {
+                let parts: Vec<&str> = out.stdout.trim().split('\x1f').collect();
+                if parts.len() == 3 {
+                    (
+                        Some(parts[0].to_string()),
+                        Some(parts[1].to_string()),
+                        parts[2].parse::<i64>().ok(),
+                    )
+                } else {
+                    (None, None, None)
+                }
+            }
+            _ => (None, None, None),
+        }
+    } else {
+        (None, None, None)
+    };
+
+    RepoSummary {
+        id: repo.id.clone(),
+        name: repo.name.clone(),
+        path: repo.path.clone(),
+        exists: true,
+        branch: parsed.branch,
+        is_detached: parsed.is_detached,
+        head_oid: parsed.head_oid,
+        upstream: parsed.upstream,
+        ahead: parsed.ahead,
+        behind: parsed.behind,
+        staged_count: parsed.staged.len(),
+        unstaged_count: unstaged_tracked_count,
+        untracked_count,
+        conflict_count: parsed.conflicts.len(),
+        last_commit_message,
+        last_commit_author,
+        last_commit_time,
+        merge_state: detect_merge_state(path),
+        error: None,
+    }
+}
+
+pub async fn get_working_tree(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<WorkingTreeStatus, AppError> {
+    let path = Path::new(&repo.path);
+    let out = runner
+        .run(
+            path,
+            Some((&repo.id, &repo.name)),
+            &["status", "--porcelain=v2", "--branch", "-z"],
+            None,
+        )
+        .await?;
+    let parsed = parse_status_porcelain_v2_z(&out.stdout);
+    Ok(WorkingTreeStatus {
+        repo_id: repo.id.clone(),
+        branch: parsed.branch,
+        upstream: parsed.upstream,
+        ahead: parsed.ahead,
+        behind: parsed.behind,
+        merge_state: detect_merge_state(path),
+        staged: parsed.staged,
+        unstaged: parsed.unstaged,
+        conflicts: parsed.conflicts,
+    })
+}
+
+pub async fn get_file_diff(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    file_path: &str,
+    staged: bool,
+    is_untracked: bool,
+) -> Result<DiffResult, AppError> {
+    let root = Path::new(&repo.path);
+    let full = ensure_safe_relative_path(root, file_path)?;
+
+    if is_untracked {
+        if !full.exists() {
+            return Ok(DiffResult {
+                file_path: file_path.to_string(),
+                is_binary: false,
+                hunks: vec![],
+                raw_header: String::new(),
+            });
+        }
+        let bytes = fs::read(&full)?;
+        return Ok(build_untracked_diff(file_path, &bytes));
+    }
+
+    let mut args = vec!["diff", "--no-ext-diff", "--unified=3"];
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.push(file_path);
+
+    let out = runner.run(root, None, &args, None).await?;
+    Ok(parse_unified_diff(&out.stdout, file_path))
+}
+
+pub async fn stage_files(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    paths: &[String],
+) -> Result<(), AppError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let root = Path::new(&repo.path);
+    let mut args: Vec<&str> = vec!["add", "--"];
+    for p in paths {
+        ensure_safe_relative_path(root, p)?;
+        args.push(p.as_str());
+    }
+    runner
+        .run(root, Some((&repo.id, &repo.name)), &args, None)
+        .await?;
+    Ok(())
+}
+
+pub async fn stage_all(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["add", "-A"],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn unstage_files(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    paths: &[String],
+) -> Result<(), AppError> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let root = Path::new(&repo.path);
+    for p in paths {
+        ensure_safe_relative_path(root, p)?;
+    }
+
+    // Use `git reset -q HEAD --` when HEAD exists, otherwise `git rm --cached --`.
+    let has_head = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["rev-parse", "--verify", "HEAD"],
+            None,
+            &[0, 128],
+        )
+        .await?
+        .exit_code
+        == 0;
+
+    let mut args: Vec<&str> = if has_head {
+        vec!["reset", "-q", "HEAD", "--"]
+    } else {
+        vec!["rm", "--cached", "-f", "--"]
+    };
+    for p in paths {
+        args.push(p.as_str());
+    }
+    runner
+        .run(root, Some((&repo.id, &repo.name)), &args, None)
+        .await?;
+    Ok(())
+}
+
+pub async fn unstage_all(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    let has_head = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["rev-parse", "--verify", "HEAD"],
+            None,
+            &[0, 128],
+        )
+        .await?
+        .exit_code
+        == 0;
+    if has_head {
+        runner
+            .run(
+                root,
+                Some((&repo.id, &repo.name)),
+                &["reset", "-q", "HEAD"],
+                None,
+            )
+            .await?;
+    } else {
+        runner
+            .run(
+                root,
+                Some((&repo.id, &repo.name)),
+                &["rm", "--cached", "-r", "-f", "."],
+                None,
+            )
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn discard_files(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    paths: &[String],
+    is_untracked: bool,
+) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    if is_untracked {
+        for p in paths {
+            let full = ensure_safe_relative_path(root, p)?;
+            if full.is_dir() {
+                fs::remove_dir_all(&full)?;
+            } else if full.exists() {
+                fs::remove_file(&full)?;
+            }
+        }
+        return Ok(());
+    }
+
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["checkout", "--"];
+    for p in paths {
+        ensure_safe_relative_path(root, p)?;
+        args.push(p.as_str());
+    }
+    runner
+        .run(root, Some((&repo.id, &repo.name)), &args, None)
+        .await?;
+    Ok(())
+}
+
+pub async fn apply_hunk_action(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    file_path: &str,
+    hunk_index: usize,
+    mode: &str,
+) -> Result<(), AppError> {
+    let staged = mode == "unstage";
+    let diff = get_file_diff(runner, repo, file_path, staged, false).await?;
+    let patch = build_single_hunk_patch(&diff, hunk_index)
+        .ok_or_else(|| AppError::InvalidInput(format!("Hunk {hunk_index} not found")))?;
+
+    let args: Vec<&str> = match mode {
+        "stage" => vec!["apply", "--cached", "--whitespace=nowarn", "-"],
+        "unstage" => vec!["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+        "discard" => vec!["apply", "--reverse", "--whitespace=nowarn", "-"],
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid hunk action: {other}"
+            )))
+        }
+    };
+
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &args,
+            Some(patch.as_bytes()),
+        )
+        .await?;
+    Ok(())
+}
+
+pub fn append_gitignore(repo: &TrackedRepo, pattern: &str) -> Result<(), AppError> {
+    let trimmed = pattern.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Ignore pattern cannot be empty".to_string(),
+        ));
+    }
+    let path = Path::new(&repo.path).join(".gitignore");
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    if existing.lines().any(|l| l.trim() == trimmed) {
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        writeln!(file)?;
+    }
+    writeln!(file, "{trimmed}")?;
+    Ok(())
+}
+
+pub async fn commit_changes(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    message: &str,
+    amend: bool,
+) -> Result<String, AppError> {
+    let msg = message.trim();
+    if msg.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Commit message cannot be empty".to_string(),
+        ));
+    }
+    let mut args = vec!["commit"];
+    if amend {
+        args.push("--amend");
+    }
+    args.push("-m");
+    args.push(msg);
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &args,
+            None,
+        )
+        .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub async fn get_last_commit_message(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<String, AppError> {
+    let out = runner
+        .run_allow_codes(
+            Path::new(&repo.path),
+            None,
+            &["log", "-n", "1", "--format=%B"],
+            None,
+            &[0, 128],
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Ok(String::new());
+    }
+    Ok(out.stdout.trim().to_string())
+}
+
+pub async fn resolve_conflict(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    file_path: &str,
+    strategy: &str,
+) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    ensure_safe_relative_path(root, file_path)?;
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+
+    match strategy {
+        "ours" => {
+            runner
+                .run(root, meta, &["checkout", "--ours", "--", file_path], None)
+                .await?;
+            runner
+                .run(root, meta, &["add", "--", file_path], None)
+                .await?;
+        }
+        "theirs" => {
+            runner
+                .run(root, meta, &["checkout", "--theirs", "--", file_path], None)
+                .await?;
+            runner
+                .run(root, meta, &["add", "--", file_path], None)
+                .await?;
+        }
+        "mark_resolved" => {
+            runner
+                .run(root, meta, &["add", "--", file_path], None)
+                .await?;
+        }
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid conflict resolution strategy: {other}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub async fn continue_operation(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    let state = detect_merge_state(root);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    match state.as_str() {
+        "merge" => {
+            runner
+                .run(root, meta, &["commit", "--no-edit"], None)
+                .await?;
+        }
+        "rebase" => {
+            runner
+                .run(
+                    root,
+                    meta,
+                    &["-c", "core.editor=true", "rebase", "--continue"],
+                    None,
+                )
+                .await?;
+        }
+        "cherry-pick" => {
+            runner
+                .run(
+                    root,
+                    meta,
+                    &["-c", "core.editor=true", "cherry-pick", "--continue"],
+                    None,
+                )
+                .await?;
+        }
+        "revert" => {
+            runner
+                .run(
+                    root,
+                    meta,
+                    &["-c", "core.editor=true", "revert", "--continue"],
+                    None,
+                )
+                .await?;
+        }
+        _ => {
+            return Err(AppError::InvalidInput(
+                "No merge, rebase, cherry-pick, or revert in progress".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub async fn abort_operation(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    let state = detect_merge_state(root);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    match state.as_str() {
+        "merge" => {
+            runner.run(root, meta, &["merge", "--abort"], None).await?;
+        }
+        "rebase" => {
+            runner.run(root, meta, &["rebase", "--abort"], None).await?;
+        }
+        "cherry-pick" => {
+            runner
+                .run(root, meta, &["cherry-pick", "--abort"], None)
+                .await?;
+        }
+        "revert" => {
+            runner.run(root, meta, &["revert", "--abort"], None).await?;
+        }
+        _ => {
+            return Err(AppError::InvalidInput(
+                "No merge, rebase, cherry-pick, or revert in progress".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub async fn fetch_repo(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["fetch", "--all", "--prune", "--tags"],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn pull_repo(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    rebase: bool,
+) -> Result<String, AppError> {
+    let args = if rebase {
+        vec!["pull", "--rebase"]
+    } else {
+        vec!["pull"]
+    };
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &args,
+            None,
+        )
+        .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub async fn push_repo(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    set_upstream: bool,
+    force_with_lease: bool,
+) -> Result<String, AppError> {
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    let mut args = vec!["push"];
+    let owned_branch: String;
+    if set_upstream {
+        let br = runner
+            .run(root, None, &["symbolic-ref", "--short", "HEAD"], None)
+            .await?;
+        owned_branch = br.stdout.trim().to_string();
+        args.push("--set-upstream");
+        args.push("origin");
+        args.push(&owned_branch);
+    } else if force_with_lease {
+        args.push("--force-with-lease");
+    }
+    let out = runner.run(root, meta, &args, None).await?;
+    let combined = if out.stdout.trim().is_empty() {
+        out.stderr.trim().to_string()
+    } else {
+        out.stdout.trim().to_string()
+    };
+    Ok(combined)
+}
+
+pub async fn list_remotes(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<Vec<RemoteInfo>, AppError> {
+    let out = runner
+        .run(Path::new(&repo.path), None, &["remote", "-v"], None)
+        .await?;
+    let mut map: HashMap<String, RemoteInfo> = HashMap::new();
+    for line in out.stdout.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].to_string();
+        let url = parts[1].to_string();
+        let kind = parts[2];
+        let entry = map.entry(name.clone()).or_insert_with(|| RemoteInfo {
+            name,
+            fetch_url: String::new(),
+            push_url: String::new(),
+            web_url: None,
+        });
+        if kind.contains("fetch") {
+            entry.fetch_url = url.clone();
+            entry.web_url = remote_url_to_web_url(&url);
+        } else if kind.contains("push") {
+            entry.push_url = url;
+        }
+    }
+    let mut remotes: Vec<RemoteInfo> = map.into_values().collect();
+    remotes.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(remotes)
+}
+
+pub async fn add_remote(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    url: &str,
+) -> Result<(), AppError> {
+    let name = name.trim();
+    let url = url.trim();
+    if name.is_empty() || url.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Remote name and URL are required".to_string(),
+        ));
+    }
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["remote", "add", name, url],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn set_remote_url(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    url: &str,
+) -> Result<(), AppError> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Remote URL cannot be empty".to_string(),
+        ));
+    }
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["remote", "set-url", name, url],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn remove_remote(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["remote", "remove", name],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn list_branches(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<Vec<BranchInfo>, AppError> {
+    let fmt = "%(HEAD)%1f%(refname:short)%1f%(refname)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname:short)%1f%(contents:subject)%1f%(committerdate:unix)";
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            None,
+            &[
+                "for-each-ref",
+                &format!("--format={fmt}"),
+                "refs/heads",
+                "refs/remotes",
+            ],
+            None,
+        )
+        .await?;
+
+    let mut branches = Vec::new();
+    for line in out.stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 8 {
+            continue;
+        }
+        let is_current = parts[0].trim() == "*";
+        let short_name = parts[1].to_string();
+        let full_ref = parts[2];
+        let is_remote = full_ref.starts_with("refs/remotes/");
+        if is_remote && short_name.ends_with("/HEAD") {
+            continue;
+        }
+        let remote_name = if is_remote {
+            short_name.split('/').next().map(|s| s.to_string())
+        } else {
+            None
+        };
+        let upstream = if parts[3].is_empty() {
+            None
+        } else {
+            Some(parts[3].to_string())
+        };
+        let (ahead, behind) = parse_track_counts(parts[4]);
+
+        branches.push(BranchInfo {
+            name: short_name,
+            is_current,
+            is_remote,
+            remote_name,
+            upstream,
+            ahead,
+            behind,
+            last_commit_sha: parts[5].to_string(),
+            last_commit_subject: parts[6].to_string(),
+            last_commit_time: parts[7].parse().unwrap_or(0),
+        });
+    }
+
+    branches.sort_by(|a, b| {
+        b.is_current
+            .cmp(&a.is_current)
+            .then_with(|| a.is_remote.cmp(&b.is_remote))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(branches)
+}
+
+fn parse_track_counts(track: &str) -> (u32, u32) {
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    let clean = track.trim().trim_matches(|c| c == '[' || c == ']');
+    for part in clean.split(',') {
+        let p = part.trim();
+        if let Some(rest) = p.strip_prefix("ahead ") {
+            ahead = rest.trim().parse().unwrap_or(0);
+        } else if let Some(rest) = p.strip_prefix("behind ") {
+            behind = rest.trim().parse().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+pub async fn checkout_branch(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    track_remote: Option<&str>,
+) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    if let Some(remote_ref) = track_remote {
+        runner
+            .run(
+                root,
+                meta,
+                &["checkout", "-b", name, "--track", remote_ref],
+                None,
+            )
+            .await?;
+    } else {
+        runner.run(root, meta, &["checkout", name], None).await?;
+    }
+    Ok(())
+}
+
+pub async fn create_branch(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    start_point: Option<&str>,
+    checkout: bool,
+) -> Result<(), AppError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Branch name cannot be empty".to_string(),
+        ));
+    }
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    let mut args = if checkout {
+        vec!["checkout", "-b", name]
+    } else {
+        vec!["branch", name]
+    };
+    if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(sp);
+    }
+    runner.run(root, meta, &args, None).await?;
+    Ok(())
+}
+
+pub async fn delete_branch(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    force: bool,
+    is_remote: bool,
+    remote_name: Option<&str>,
+) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    if is_remote {
+        let remote = remote_name.unwrap_or("origin");
+        let branch_short = name.strip_prefix(&format!("{remote}/")).unwrap_or(name);
+        runner
+            .run(
+                root,
+                meta,
+                &["push", remote, "--delete", branch_short],
+                None,
+            )
+            .await?;
+    } else {
+        let flag = if force { "-D" } else { "-d" };
+        runner
+            .run(root, meta, &["branch", flag, name], None)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn rename_branch(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    old_name: &str,
+    new_name: &str,
+) -> Result<(), AppError> {
+    let new_name = new_name.trim();
+    if new_name.is_empty() {
+        return Err(AppError::InvalidInput(
+            "New branch name cannot be empty".to_string(),
+        ));
+    }
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["branch", "-m", old_name, new_name],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn merge_branch(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    source: &str,
+) -> Result<String, AppError> {
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["merge", source],
+            None,
+        )
+        .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub async fn rebase_branch(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    onto: &str,
+) -> Result<String, AppError> {
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["rebase", onto],
+            None,
+        )
+        .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub async fn list_tags(runner: &GitRunner, repo: &TrackedRepo) -> Result<Vec<TagInfo>, AppError> {
+    let fmt = "%(refname:short)%1f%(objecttype)%1f%(objectname:short)%1f%(*objectname:short)%1f%(contents:subject)%1f%(creatordate:unix)";
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            None,
+            &[
+                "for-each-ref",
+                "--sort=-creatordate",
+                &format!("--format={fmt}"),
+                "refs/tags",
+            ],
+            None,
+        )
+        .await?;
+
+    let mut tags = Vec::new();
+    for line in out.stdout.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 6 {
+            continue;
+        }
+        let is_annotated = parts[1] == "tag";
+        let target_sha = if is_annotated && !parts[3].is_empty() {
+            parts[3].to_string()
+        } else {
+            parts[2].to_string()
+        };
+        tags.push(TagInfo {
+            name: parts[0].to_string(),
+            target_sha,
+            message: parts[4].to_string(),
+            timestamp: parts[5].parse().unwrap_or(0),
+            is_annotated,
+        });
+    }
+    Ok(tags)
+}
+
+pub async fn create_tag(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    target: Option<&str>,
+    message: Option<&str>,
+) -> Result<(), AppError> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Tag name cannot be empty".to_string(),
+        ));
+    }
+    let mut args = vec!["tag"];
+    let msg = message.map(str::trim).unwrap_or("");
+    if !msg.is_empty() {
+        args.push("-a");
+        args.push(name);
+        args.push("-m");
+        args.push(msg);
+    } else {
+        args.push(name);
+    }
+    if let Some(t) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(t);
+    }
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &args,
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_tag(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    delete_remote: bool,
+) -> Result<(), AppError> {
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    runner.run(root, meta, &["tag", "-d", name], None).await?;
+    if delete_remote {
+        let _ = runner
+            .run(root, meta, &["push", "origin", "--delete", name], None)
+            .await;
+    }
+    Ok(())
+}
+
+pub async fn push_tag(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    name: &str,
+    remote: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["push", remote, name],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+async fn load_refs_map(runner: &GitRunner, root: &Path) -> HashMap<String, Vec<RefBadge>> {
+    let mut map: HashMap<String, Vec<RefBadge>> = HashMap::new();
+
+    if let Ok(head_out) = runner
+        .run_allow_codes(root, None, &["rev-parse", "HEAD"], None, &[0, 128])
+        .await
+    {
+        if head_out.exit_code == 0 {
+            let head_sha = head_out.stdout.trim().to_string();
+            let head_branch = runner
+                .run_allow_codes(
+                    root,
+                    None,
+                    &["symbolic-ref", "--short", "HEAD"],
+                    None,
+                    &[0, 128],
+                )
+                .await
+                .ok()
+                .and_then(|o| {
+                    if o.exit_code == 0 {
+                        Some(o.stdout.trim().to_string())
+                    } else {
+                        None
+                    }
+                });
+            let label = match head_branch {
+                Some(b) => format!("HEAD -> {b}"),
+                None => "HEAD".to_string(),
+            };
+            map.entry(head_sha).or_default().push(RefBadge {
+                name: label,
+                kind: "head".to_string(),
+            });
+        }
+    }
+
+    if let Ok(out) = runner
+        .run_allow_codes(root, None, &["show-ref", "--dereference"], None, &[0, 1])
+        .await
+    {
+        let mut peeled_tags: HashSet<String> = HashSet::new();
+        let lines: Vec<&str> = out.stdout.lines().collect();
+        for line in &lines {
+            if let Some((_, r)) = line.split_once(' ') {
+                if r.starts_with("refs/tags/") && r.ends_with("^{}") {
+                    peeled_tags.insert(r.trim_end_matches("^{}").to_string());
+                }
+            }
+        }
+        for line in lines {
+            let Some((sha, refname)) = line.split_once(' ') else {
+                continue;
+            };
+            if let Some(name) = refname.strip_prefix("refs/heads/") {
+                map.entry(sha.to_string()).or_default().push(RefBadge {
+                    name: name.to_string(),
+                    kind: "local".to_string(),
+                });
+            } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
+                if !name.ends_with("/HEAD") {
+                    map.entry(sha.to_string()).or_default().push(RefBadge {
+                        name: name.to_string(),
+                        kind: "remote".to_string(),
+                    });
+                }
+            } else if let Some(name) = refname.strip_prefix("refs/tags/") {
+                if let Some(tag_name) = name.strip_suffix("^{}") {
+                    map.entry(sha.to_string()).or_default().push(RefBadge {
+                        name: tag_name.to_string(),
+                        kind: "tag".to_string(),
+                    });
+                } else if !peeled_tags.contains(refname) {
+                    map.entry(sha.to_string()).or_default().push(RefBadge {
+                        name: name.to_string(),
+                        kind: "tag".to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    map
+}
+
+pub async fn get_commit_graph(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    limit: usize,
+    skip: usize,
+    branch_filter: Option<&str>,
+    search: Option<&str>,
+) -> Result<Vec<CommitEntry>, AppError> {
+    let root = Path::new(&repo.path);
+    let refs_map = load_refs_map(runner, root).await;
+    let limit_str = limit.to_string();
+    let skip_str = skip.to_string();
+    let mut args = vec!["log", "--date-order"];
+    if let Some(b) = branch_filter
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "__all__")
+    {
+        args.push(b);
+    } else {
+        args.push("--all");
+    }
+    let grep_owned: String;
+    if let Some(q) = search.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-i");
+        grep_owned = format!("--grep={q}");
+        args.push(&grep_owned);
+    }
+    args.push("-n");
+    args.push(&limit_str);
+    args.push("--skip");
+    args.push(&skip_str);
+    args.push("--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s");
+
+    let out = runner
+        .run_allow_codes(root, None, &args, None, &[0, 128])
+        .await?;
+    if out.exit_code != 0 {
+        return Ok(vec![]);
+    }
+    Ok(parse_commit_log(&out.stdout, &refs_map))
+}
+
+pub async fn get_commit_detail(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    sha: &str,
+) -> Result<CommitDetail, AppError> {
+    let root = Path::new(&repo.path);
+    let refs_map = load_refs_map(runner, root).await;
+    let header_out = runner
+        .run(
+            root,
+            None,
+            &[
+                "show",
+                "--no-patch",
+                "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s%x1f%b",
+                sha,
+            ],
+            None,
+        )
+        .await?;
+    let fields: Vec<&str> = header_out.stdout.splitn(7, '\x1f').collect();
+    if fields.len() < 7 {
+        return Err(AppError::Git("Failed to parse commit details".to_string()));
+    }
+    let full_sha = fields[0].trim().to_string();
+    let parents = if fields[1].trim().is_empty() {
+        Vec::new()
+    } else {
+        fields[1]
+            .split_whitespace()
+            .map(|s| s.to_string())
+            .collect()
+    };
+
+    // File statuses
+    let status_out = runner
+        .run(
+            root,
+            None,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--name-status",
+                "-r",
+                "--root",
+                sha,
+            ],
+            None,
+        )
+        .await?;
+    let mut status_by_path: HashMap<String, String> = HashMap::new();
+    for line in status_out.stdout.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() >= 2 {
+            let st = cols[0].chars().next().unwrap_or('M').to_string();
+            let path = cols.last().copied().unwrap_or("").to_string();
+            status_by_path.insert(path, st);
+        }
+    }
+
+    // Numstat
+    let numstat_out = runner
+        .run(
+            root,
+            None,
+            &[
+                "diff-tree",
+                "--no-commit-id",
+                "--numstat",
+                "-r",
+                "--root",
+                sha,
+            ],
+            None,
+        )
+        .await?;
+    let mut files = Vec::new();
+    for line in numstat_out.stdout.lines() {
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 3 {
+            continue;
+        }
+        let additions = cols[0].parse().unwrap_or(0);
+        let deletions = cols[1].parse().unwrap_or(0);
+        let path = cols[2].to_string();
+        let status = status_by_path
+            .remove(&path)
+            .unwrap_or_else(|| "M".to_string());
+        files.push(CommitFileStat {
+            path,
+            status,
+            additions,
+            deletions,
+        });
+    }
+
+    Ok(CommitDetail {
+        short_sha: full_sha.chars().take(7).collect(),
+        refs: refs_map.get(&full_sha).cloned().unwrap_or_default(),
+        sha: full_sha,
+        parents,
+        author_name: fields[2].to_string(),
+        author_email: fields[3].to_string(),
+        timestamp: fields[4].trim().parse().unwrap_or(0),
+        subject: fields[5].to_string(),
+        body: fields[6].trim().to_string(),
+        files,
+    })
+}
+
+pub async fn get_commit_file_diff(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    sha: &str,
+    file_path: &str,
+) -> Result<DiffResult, AppError> {
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            None,
+            &[
+                "show",
+                "--no-ext-diff",
+                "--format=",
+                "--unified=3",
+                sha,
+                "--",
+                file_path,
+            ],
+            None,
+        )
+        .await?;
+    Ok(parse_unified_diff(&out.stdout, file_path))
+}
+
+pub async fn cherry_pick(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    sha: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["cherry-pick", sha],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn revert_commit(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    sha: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["revert", "--no-edit", sha],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn reset_to_commit(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    sha: &str,
+    mode: &str,
+) -> Result<(), AppError> {
+    let flag = match mode {
+        "soft" => "--soft",
+        "mixed" => "--mixed",
+        "hard" => "--hard",
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid reset mode: {other}"
+            )))
+        }
+    };
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["reset", flag, sha],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn list_stashes(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<Vec<StashEntry>, AppError> {
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            None,
+            &["stash", "list", "--format=%gd%x1f%at%x1f%gs"],
+            None,
+        )
+        .await?;
+    let mut entries = Vec::new();
+    for (idx, line) in out.stdout.lines().enumerate() {
+        let parts: Vec<&str> = line.split('\x1f').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let subject = parts[2];
+        let (branch, message) = if let Some((_, rest)) = subject.split_once("WIP on ") {
+            if let Some((b, m)) = rest.split_once(": ") {
+                (b.to_string(), m.to_string())
+            } else {
+                (rest.to_string(), subject.to_string())
+            }
+        } else if let Some((_, rest)) = subject.split_once("On ") {
+            if let Some((b, m)) = rest.split_once(": ") {
+                (b.to_string(), m.to_string())
+            } else {
+                (rest.to_string(), subject.to_string())
+            }
+        } else {
+            ("—".to_string(), subject.to_string())
+        };
+        entries.push(StashEntry {
+            index: idx,
+            reference: parts[0].to_string(),
+            branch,
+            message,
+            timestamp: parts[1].parse().unwrap_or(0),
+        });
+    }
+    Ok(entries)
+}
+
+pub async fn create_stash(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<(), AppError> {
+    let mut args = vec!["stash", "push"];
+    if include_untracked {
+        args.push("--include-untracked");
+    }
+    if let Some(m) = message.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push("-m");
+        args.push(m);
+    }
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &args,
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn get_stash_diff(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    stash_ref: &str,
+) -> Result<DiffResult, AppError> {
+    let out = runner
+        .run(
+            Path::new(&repo.path),
+            None,
+            &[
+                "stash",
+                "show",
+                "-p",
+                "--no-ext-diff",
+                "--include-untracked",
+                stash_ref,
+            ],
+            None,
+        )
+        .await?;
+    Ok(parse_unified_diff(&out.stdout, stash_ref))
+}
+
+pub async fn apply_stash(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    stash_ref: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["stash", "apply", stash_ref],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn pop_stash(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    stash_ref: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["stash", "pop", stash_ref],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn drop_stash(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    stash_ref: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["stash", "drop", stash_ref],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn branch_from_stash(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    stash_ref: &str,
+    branch_name: &str,
+) -> Result<(), AppError> {
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["stash", "branch", branch_name.trim(), stash_ref],
+            None,
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn list_tracked_files(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<Vec<String>, AppError> {
+    let out = runner
+        .run(Path::new(&repo.path), None, &["ls-files", "-z"], None)
+        .await?;
+    let mut files: Vec<String> = out
+        .stdout
+        .split('\0')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+pub async fn get_file_history(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    file_path: &str,
+    limit: usize,
+) -> Result<Vec<CommitEntry>, AppError> {
+    let root = Path::new(&repo.path);
+    ensure_safe_relative_path(root, file_path)?;
+    let limit_str = limit.to_string();
+    let out = runner
+        .run_allow_codes(
+            root,
+            None,
+            &[
+                "log",
+                "--follow",
+                "-n",
+                &limit_str,
+                "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%at%x1f%s",
+                "--",
+                file_path,
+            ],
+            None,
+            &[0, 128],
+        )
+        .await?;
+    if out.exit_code != 0 {
+        return Ok(vec![]);
+    }
+    Ok(parse_commit_log(&out.stdout, &HashMap::new()))
+}
+
+pub async fn get_file_blame(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    file_path: &str,
+) -> Result<Vec<BlameLine>, AppError> {
+    let root = Path::new(&repo.path);
+    ensure_safe_relative_path(root, file_path)?;
+    let out = runner
+        .run(
+            root,
+            None,
+            &["blame", "--line-porcelain", "--", file_path],
+            None,
+        )
+        .await?;
+    Ok(parse_blame_porcelain(&out.stdout))
+}
+
+async fn collect_repo_activity_commits(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Vec<ActivityCommitBrief> {
+    let root = Path::new(&repo.path);
+    if !root.exists() {
+        return Vec::new();
+    }
+    let out = runner
+        .run_allow_codes(
+            root,
+            None,
+            &[
+                "log",
+                "--all",
+                "--since=366 days ago",
+                "--format=%x1e%H%x1f%an%x1f%at%x1f%s",
+            ],
+            None,
+            &[0, 128],
+        )
+        .await;
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if out.exit_code != 0 {
+        return Vec::new();
+    }
+    let mut commits = Vec::new();
+    for rec in out.stdout.split('\x1e') {
+        let trimmed = rec.trim_matches(|c| c == '\n' || c == '\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\x1f').collect();
+        if parts.len() < 4 {
+            continue;
+        }
+        let sha = parts[0].to_string();
+        commits.push(ActivityCommitBrief {
+            short_sha: sha.chars().take(7).collect(),
+            sha,
+            repo_id: repo.id.clone(),
+            repo_name: repo.name.clone(),
+            author: parts[1].to_string(),
+            timestamp: parts[2].parse().unwrap_or(0),
+            subject: parts[3].to_string(),
+        });
+    }
+    commits
+}
+
+pub async fn get_repo_activity(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<ActivityData, AppError> {
+    let commits = collect_repo_activity_commits(runner, repo).await;
+    Ok(compute_activity(commits, Utc::now().date_naive()))
+}
+
+pub async fn get_combined_activity(
+    runner: &GitRunner,
+    repos: &[TrackedRepo],
+) -> Result<ActivityData, AppError> {
+    let mut all = Vec::new();
+    for repo in repos {
+        all.extend(collect_repo_activity_commits(runner, repo).await);
+    }
+    Ok(compute_activity(all, Utc::now().date_naive()))
+}
+
+pub async fn get_repo_analytics(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<AnalyticsData, AppError> {
+    let root = Path::new(&repo.path);
+
+    // 1. Contributors
+    let log_out = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["log", "--all", "-n", "1000", "--format=%an%x1f%ae%x1f%at"],
+            None,
+            &[0, 128],
+        )
+        .await?;
+    let mut contrib_map: HashMap<String, (String, String, usize, i64, i64)> = HashMap::new();
+    let mut total_commits_sampled = 0usize;
+    if log_out.exit_code == 0 {
+        for line in log_out.stdout.lines() {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() < 3 {
+                continue;
+            }
+            let name = parts[0].to_string();
+            let email = parts[1].to_string();
+            let ts = parts[2].parse::<i64>().unwrap_or(0);
+            let key = email.to_ascii_lowercase();
+            total_commits_sampled += 1;
+            let entry = contrib_map
+                .entry(key)
+                .or_insert_with(|| (name, email, 0, ts, ts));
+            entry.2 += 1;
+            if ts > 0 && (entry.3 == 0 || ts < entry.3) {
+                entry.3 = ts;
+            }
+            if ts > entry.4 {
+                entry.4 = ts;
+            }
+        }
+    }
+    let mut contributors: Vec<ContributorStat> = contrib_map
+        .into_values()
+        .map(|(name, email, commits, first_commit, last_commit)| {
+            let pct = if total_commits_sampled > 0 {
+                (commits as f64 / total_commits_sampled as f64) * 100.0
+            } else {
+                0.0
+            };
+            ContributorStat {
+                name,
+                email,
+                commits,
+                percentage: (pct * 10.0).round() / 10.0,
+                first_commit,
+                last_commit,
+            }
+        })
+        .collect();
+    contributors.sort_by_key(|a| std::cmp::Reverse(a.commits));
+    contributors.truncate(15);
+
+    // 2. Language distribution from tracked files
+    let files = list_tracked_files(runner, repo).await?;
+    let total_tracked_files = files.len();
+    let mut lang_map: HashMap<&'static str, (&'static str, usize, u64)> = HashMap::new();
+    let mut total_bytes = 0u64;
+    for rel in &files {
+        if let Some((lang, color)) = detect_language(rel) {
+            let full = root.join(rel);
+            let bytes = fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+            total_bytes += bytes;
+            let entry = lang_map.entry(lang).or_insert((color, 0, 0));
+            entry.1 += 1;
+            entry.2 += bytes;
+        }
+    }
+    let mut languages: Vec<LanguageStat> = lang_map
+        .into_iter()
+        .map(|(lang, (color, files, bytes))| {
+            let pct = if total_bytes > 0 {
+                (bytes as f64 / total_bytes as f64) * 100.0
+            } else {
+                0.0
+            };
+            LanguageStat {
+                language: lang.to_string(),
+                color: color.to_string(),
+                files,
+                bytes,
+                percentage: (pct * 10.0).round() / 10.0,
+            }
+        })
+        .collect();
+    languages.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    languages.truncate(10);
+
+    // 3. File hotspots from last 400 commits
+    let churn_out = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["log", "-n", "400", "--name-only", "--format="],
+            None,
+            &[0, 128],
+        )
+        .await?;
+    let mut touches: HashMap<String, usize> = HashMap::new();
+    if churn_out.exit_code == 0 {
+        for line in churn_out.stdout.lines() {
+            let p = line.trim();
+            if !p.is_empty() {
+                *touches.entry(p.to_string()).or_insert(0) += 1;
+            }
+        }
+    }
+    let mut hotspots: Vec<HotspotStat> = touches
+        .into_iter()
+        .map(|(path, touches)| HotspotStat { path, touches })
+        .collect();
+    hotspots.sort_by_key(|a| std::cmp::Reverse(a.touches));
+    hotspots.truncate(12);
+
+    Ok(AnalyticsData {
+        contributors,
+        languages,
+        hotspots,
+        total_tracked_files,
+        total_commits_sampled,
+    })
+}
+
+pub async fn run_custom_git_command(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    raw_args: &str,
+) -> Result<CustomCommandResult, AppError> {
+    let parsed = parse_shell_args(raw_args)?;
+    if parsed.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Enter a git subcommand, e.g. status -sb".to_string(),
+        ));
+    }
+    let refs: Vec<&str> = parsed.iter().map(String::as_str).collect();
+    let display = format!("git {}", refs.join(" "));
+    // Allow any exit code so the user sees the real output inside the mini console.
+    let codes: Vec<i32> = (0..=255).collect();
+    let out = runner
+        .run_allow_codes(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &refs,
+            None,
+            &codes,
+        )
+        .await?;
+    Ok(CustomCommandResult {
+        command: display,
+        exit_code: out.exit_code,
+        duration_ms: out.duration_ms,
+        stdout: out.stdout,
+        stderr: out.stderr,
+    })
+}
+
+pub async fn detect_git_version(runner: &GitRunner) -> Result<String, AppError> {
+    let out = runner
+        .run(Path::new("."), None, &["--version"], None)
+        .await?;
+    Ok(out.stdout.trim().to_string())
+}
+
+pub fn open_in_editor(path: &str, preferred_editor: &str) -> Result<(), AppError> {
+    let editor = if preferred_editor.trim().is_empty() {
+        "code"
+    } else {
+        preferred_editor.trim()
+    };
+    let mut cmd = StdCommand::new(editor);
+    cmd.arg(path);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.spawn()
+        .map_err(|e| AppError::InvalidInput(format!("Failed to launch editor '{editor}': {e}")))?;
+    Ok(())
+}
+
+pub fn open_in_terminal(path: &str) -> Result<(), AppError> {
+    #[cfg(target_os = "macos")]
+    {
+        StdCommand::new("open")
+            .args(["-a", "Terminal", path])
+            .spawn()
+            .map_err(|e| AppError::Io(e))?;
+        return Ok(());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let res = StdCommand::new("wt").args(["-d", path]).spawn();
+        if res.is_err() {
+            StdCommand::new("cmd")
+                .args(["/C", "start", "cmd.exe", "/K", &format!("cd /d {path}")])
+                .spawn()
+                .map_err(|e| AppError::Io(e))?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for (bin, args) in [
+            ("x-terminal-emulator", vec!["--working-directory", path]),
+            ("gnome-terminal", vec!["--working-directory", path]),
+            ("konsole", vec!["--workdir", path]),
+            ("kitty", vec!["--directory", path]),
+            ("alacritty", vec!["--working-directory", path]),
+            (
+                "xterm",
+                vec!["-e", "sh", "-c", &format!("cd '{path}' && exec $SHELL")],
+            ),
+        ] {
+            if StdCommand::new(bin).args(args).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err(AppError::InvalidInput(
+            "No supported terminal emulator found on PATH".to_string(),
+        ))
+    }
+}

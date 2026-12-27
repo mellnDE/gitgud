@@ -1,0 +1,394 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::Path;
+
+use chrono::{Duration, NaiveDate};
+use tempfile::TempDir;
+
+use crate::git::operations;
+use crate::git::parsers::{
+    build_single_hunk_patch, compute_activity, detect_language, parse_blame_porcelain,
+    parse_commit_log, parse_status_porcelain_v2_z, parse_unified_diff, remote_url_to_web_url,
+};
+use crate::git::runner::{parse_shell_args, GitRunner};
+use crate::models::{ActivityCommitBrief, RefBadge, TrackedRepo};
+
+#[test]
+fn test_parse_status_v2_full() {
+    let raw = concat!(
+        "# branch.oid 0123456789abcdef0123456789abcdef01234567\0",
+        "# branch.head main\0",
+        "# branch.upstream origin/main\0",
+        "# branch.ab +3 -2\0",
+        "1 MM N... 100644 100644 100644 aaa bbb src/app.rs\0",
+        "2 R. N... 100644 100644 100644 aaa bbb R100 new_name.rs\0old_name.rs\0",
+        "u UU N... 100644 100644 100644 100644 aaa bbb ccc conflict.txt\0",
+        "? untracked file.txt\0"
+    );
+
+    let st = parse_status_porcelain_v2_z(raw);
+    assert_eq!(st.branch, "main");
+    assert!(!st.is_detached);
+    assert_eq!(st.upstream.as_deref(), Some("origin/main"));
+    assert_eq!(st.ahead, 3);
+    assert_eq!(st.behind, 2);
+    assert_eq!(st.staged.len(), 2);
+    assert_eq!(st.staged[1].path, "new_name.rs");
+    assert_eq!(st.staged[1].orig_path.as_deref(), Some("old_name.rs"));
+    assert_eq!(st.unstaged.len(), 2);
+    assert!(st.unstaged[1].is_untracked);
+    assert_eq!(st.unstaged[1].path, "untracked file.txt");
+    assert_eq!(st.conflicts.len(), 1);
+    assert_eq!(st.conflicts[0].path, "conflict.txt");
+}
+
+#[test]
+fn test_parse_status_unborn_head() {
+    let raw = "# branch.oid (initial)\0# branch.head main\0? README.md\0";
+    let st = parse_status_porcelain_v2_z(raw);
+    assert!(st.head_oid.is_none());
+    assert_eq!(st.branch, "main");
+    assert_eq!(st.unstaged.len(), 1);
+}
+
+#[test]
+fn test_parse_unified_diff_and_single_hunk_patch() {
+    let raw = "\
+diff --git a/hello.txt b/hello.txt
+index 1111111..2222222 100644
+--- a/hello.txt
++++ b/hello.txt
+@@ -1,3 +1,3 @@
+ line 1
+-line 2
++line two
+ line 3
+@@ -10,2 +10,3 @@
+ tail 1
++tail 2
+ tail 3
+";
+    let diff = parse_unified_diff(raw, "hello.txt");
+    assert!(!diff.is_binary);
+    assert_eq!(diff.hunks.len(), 2);
+    assert_eq!(diff.hunks[0].lines.len(), 4);
+    assert_eq!(diff.hunks[0].lines[1].old_line_no, Some(2));
+    assert_eq!(diff.hunks[0].lines[2].new_line_no, Some(2));
+
+    let patch = build_single_hunk_patch(&diff, 1).expect("hunk 1 patch");
+    assert!(patch.contains("@@ -10,2 +10,3 @@"));
+    assert!(!patch.contains("-line 2"));
+    assert!(patch.contains("+tail 2"));
+}
+
+#[test]
+fn test_parse_commit_log_and_refs() {
+    let mut refs = HashMap::new();
+    refs.insert(
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+        vec![RefBadge {
+            name: "main".to_string(),
+            kind: "local".to_string(),
+        }],
+    );
+    let raw = "\x1eaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x1fbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\x1fAlice\x1falice@example.com\x1f1700000000\x1ffeat: initial commit\n";
+    let commits = parse_commit_log(raw, &refs);
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].short_sha, "aaaaaaa");
+    assert_eq!(commits[0].parents.len(), 1);
+    assert_eq!(commits[0].refs.len(), 1);
+    assert_eq!(commits[0].refs[0].name, "main");
+}
+
+#[test]
+fn test_parse_blame_porcelain_caches_author() {
+    let sha = "1234567890abcdef1234567890abcdef12345678";
+    let raw = format!(
+        "{sha} 1 1 2\nauthor Jane Dev\nauthor-time 1700000100\n\tfn main() {{\n{sha} 2 2\n\t    println!(\"hi\");\n"
+    );
+    let lines = parse_blame_porcelain(&raw);
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].author, "Jane Dev");
+    assert_eq!(lines[1].author, "Jane Dev");
+    assert_eq!(lines[1].line_number, 2);
+}
+
+#[test]
+fn test_remote_url_to_web_url() {
+    assert_eq!(
+        remote_url_to_web_url("git@github.com:mellnDE/gitgud.git").as_deref(),
+        Some("https://github.com/mellnDE/gitgud")
+    );
+    assert_eq!(
+        remote_url_to_web_url("ssh://git@gitlab.com/org/repo.git").as_deref(),
+        Some("https://gitlab.com/org/repo")
+    );
+    assert_eq!(
+        remote_url_to_web_url("https://gitea.example.com/team/app.git").as_deref(),
+        Some("https://gitea.example.com/team/app")
+    );
+    assert_eq!(remote_url_to_web_url("/local/bare.git"), None);
+}
+
+#[test]
+fn test_parse_shell_args() {
+    assert_eq!(
+        parse_shell_args("git commit -m \"hello world\"").unwrap(),
+        vec!["commit", "-m", "hello world"]
+    );
+    assert_eq!(
+        parse_shell_args("status -sb").unwrap(),
+        vec!["status", "-sb"]
+    );
+    assert!(parse_shell_args("commit -m \"unclosed").is_err());
+}
+
+#[test]
+fn test_detect_language_and_activity_streaks() {
+    assert_eq!(detect_language("src/main.rs").map(|x| x.0), Some("Rust"));
+    assert_eq!(detect_language("Cargo.lock"), None);
+
+    let today = NaiveDate::from_ymd_opt(2026, 12, 27).unwrap();
+    let ts = |days_ago: i64| {
+        (today - Duration::days(days_ago))
+            .and_hms_opt(12, 0, 0)
+            .unwrap()
+            .and_utc()
+            .timestamp()
+    };
+
+    let commits = vec![
+        ActivityCommitBrief {
+            sha: "1".into(),
+            short_sha: "1".into(),
+            repo_id: "r1".into(),
+            repo_name: "gitgud".into(),
+            author: "A".into(),
+            subject: "c1".into(),
+            timestamp: ts(0),
+        },
+        ActivityCommitBrief {
+            sha: "2".into(),
+            short_sha: "2".into(),
+            repo_id: "r1".into(),
+            repo_name: "gitgud".into(),
+            author: "A".into(),
+            subject: "c2".into(),
+            timestamp: ts(1),
+        },
+        ActivityCommitBrief {
+            sha: "3".into(),
+            short_sha: "3".into(),
+            repo_id: "r1".into(),
+            repo_name: "gitgud".into(),
+            author: "A".into(),
+            subject: "c3".into(),
+            timestamp: ts(2),
+        },
+    ];
+    let act = compute_activity(commits, today);
+    assert_eq!(act.total_commits, 3);
+    assert_eq!(act.current_streak, 3);
+    assert_eq!(act.longest_streak, 3);
+    assert_eq!(act.heatmap.len(), 365);
+    assert_eq!(act.daily.len(), 30);
+    assert_eq!(act.weekly.len(), 16);
+    assert_eq!(act.monthly.len(), 12);
+}
+
+async fn setup_repo_with_identity(runner: &GitRunner, dir: &Path) {
+    runner
+        .run(dir, None, &["init", "-b", "main"], None)
+        .await
+        .unwrap();
+    runner
+        .run(dir, None, &["config", "user.name", "Test Dev"], None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            dir,
+            None,
+            &["config", "user.email", "test@example.com"],
+            None,
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn test_end_to_end_git_workflow_and_conflicts() {
+    let tmp = TempDir::new().unwrap();
+    let bare_path = tmp.path().join("origin.git");
+    let work_path = tmp.path().join("work");
+    let other_path = tmp.path().join("other");
+    fs::create_dir_all(&bare_path).unwrap();
+    fs::create_dir_all(&work_path).unwrap();
+
+    let runner = GitRunner::new("git".to_string(), None);
+    runner
+        .run(&bare_path, None, &["init", "--bare", "-b", "main"], None)
+        .await
+        .unwrap();
+
+    setup_repo_with_identity(&runner, &work_path).await;
+    let bare_str = bare_path.to_string_lossy().to_string();
+    runner
+        .run(
+            &work_path,
+            None,
+            &["remote", "add", "origin", &bare_str],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let repo = TrackedRepo {
+        id: "r1".into(),
+        name: "work".into(),
+        path: work_path.to_string_lossy().to_string(),
+        pinned: false,
+        color: "#3b82f6".into(),
+        added_at: 0,
+    };
+
+    // Initial commit & push with upstream
+    fs::write(
+        work_path.join("app.rs"),
+        "fn main() {\n    println!(\"v1\");\n}\n",
+    )
+    .unwrap();
+    operations::stage_all(&runner, &repo).await.unwrap();
+    operations::commit_changes(&runner, &repo, "feat: initial", false)
+        .await
+        .unwrap();
+    operations::push_repo(&runner, &repo, true, false)
+        .await
+        .unwrap();
+
+    // Clone into `other`, push a commit to create behind=1 after fetch
+    operations::clone_repo(&runner, &bare_str, &other_path)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &other_path,
+            None,
+            &["config", "user.name", "Other Dev"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &other_path,
+            None,
+            &["config", "user.email", "other@example.com"],
+            None,
+        )
+        .await
+        .unwrap();
+    fs::write(other_path.join("other.txt"), "hello from remote\n").unwrap();
+    runner
+        .run(&other_path, None, &["add", "."], None)
+        .await
+        .unwrap();
+    runner
+        .run(&other_path, None, &["commit", "-m", "remote commit"], None)
+        .await
+        .unwrap();
+    runner
+        .run(&other_path, None, &["push"], None)
+        .await
+        .unwrap();
+
+    // Fetch and verify behind == 1
+    operations::fetch_repo(&runner, &repo).await.unwrap();
+    let summary = operations::get_repo_summary(&runner, &repo).await;
+    assert_eq!(summary.behind, 1);
+    assert_eq!(summary.ahead, 0);
+
+    // Pull fast-forward
+    operations::pull_repo(&runner, &repo, false).await.unwrap();
+    let summary_after = operations::get_repo_summary(&runner, &repo).await;
+    assert_eq!(summary_after.behind, 0);
+
+    // Stash create, diff, pop
+    fs::write(work_path.join("scratch.txt"), "temp work\n").unwrap();
+    operations::create_stash(&runner, &repo, Some("wip scratch"), true)
+        .await
+        .unwrap();
+    let stashes = operations::list_stashes(&runner, &repo).await.unwrap();
+    assert_eq!(stashes.len(), 1);
+    operations::pop_stash(&runner, &repo, &stashes[0].reference)
+        .await
+        .unwrap();
+    assert!(work_path.join("scratch.txt").exists());
+    fs::remove_file(work_path.join("scratch.txt")).unwrap();
+
+    // Create branch + tag + analytics + blame + conflict resolution
+    operations::create_tag(&runner, &repo, "v0.1.0", None, Some("First release"))
+        .await
+        .unwrap();
+    let tags = operations::list_tags(&runner, &repo).await.unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(tags[0].name, "v0.1.0");
+    let branches = operations::list_branches(&runner, &repo).await.unwrap();
+    assert!(branches.iter().any(|b| b.name == "main" && b.is_current));
+
+    let blame = operations::get_file_blame(&runner, &repo, "app.rs")
+        .await
+        .unwrap();
+    assert_eq!(blame.len(), 3);
+
+    let analytics = operations::get_repo_analytics(&runner, &repo)
+        .await
+        .unwrap();
+    assert!(!analytics.contributors.is_empty());
+    assert_eq!(analytics.languages[0].language, "Rust");
+
+    // Trigger real merge conflict and resolve using 'ours'
+    operations::create_branch(&runner, &repo, "feature", None, true)
+        .await
+        .unwrap();
+    fs::write(
+        work_path.join("app.rs"),
+        "fn main() {\n    println!(\"feature\");\n}\n",
+    )
+    .unwrap();
+    operations::stage_all(&runner, &repo).await.unwrap();
+    operations::commit_changes(&runner, &repo, "feat: feature change", false)
+        .await
+        .unwrap();
+
+    operations::checkout_branch(&runner, &repo, "main", None)
+        .await
+        .unwrap();
+    fs::write(
+        work_path.join("app.rs"),
+        "fn main() {\n    println!(\"main\");\n}\n",
+    )
+    .unwrap();
+    operations::stage_all(&runner, &repo).await.unwrap();
+    operations::commit_changes(&runner, &repo, "feat: main change", false)
+        .await
+        .unwrap();
+
+    let merge_res = operations::merge_branch(&runner, &repo, "feature").await;
+    assert!(merge_res.is_err());
+
+    let wt = operations::get_working_tree(&runner, &repo).await.unwrap();
+    assert_eq!(wt.merge_state, "merge");
+    assert_eq!(wt.conflicts.len(), 1);
+
+    operations::resolve_conflict(&runner, &repo, "app.rs", "ours")
+        .await
+        .unwrap();
+    operations::continue_operation(&runner, &repo)
+        .await
+        .unwrap();
+
+    let final_wt = operations::get_working_tree(&runner, &repo).await.unwrap();
+    assert_eq!(final_wt.merge_state, "none");
+    assert!(final_wt.conflicts.is_empty());
+}
