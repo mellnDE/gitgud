@@ -7,9 +7,9 @@ use tauri::{AppHandle, Manager, State};
 use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
-use crate::git::operations;
 use crate::git::runner::GitRunner;
 use crate::git::ssh_env;
+use crate::git::{branch_tools, operations};
 use crate::models::{
     ActivityData, AnalyticsData, AppConfig, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CustomCommandResult, DiffResult, DiscoveredRepo,
@@ -659,6 +659,93 @@ pub async fn create_branch(
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::create_branch(&runner, &repo, &name, start_point.as_deref(), checkout).await
+}
+
+#[tauri::command]
+pub async fn publish_branch(
+    state: State<'_, AppState>,
+    repo_id: String,
+    name: String,
+    remote: String,
+    start_point: Option<String>,
+    checkout: bool,
+) -> Result<(), AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let runner = state.runner().await;
+    branch_tools::publish_branch(
+        &runner,
+        &repo,
+        &name,
+        &remote,
+        start_point.as_deref(),
+        checkout,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn compare_branches(
+    state: State<'_, AppState>,
+    repo_id: String,
+    base: String,
+    head: String,
+) -> Result<branch_tools::BranchComparison, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    branch_tools::compare_branches(&state.runner().await, &repo, &base, &head).await
+}
+
+#[tauri::command]
+pub async fn list_head_reflog(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<Vec<branch_tools::ReflogEntry>, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    branch_tools::list_head_reflog(&state.runner().await, &repo).await
+}
+
+#[tauri::command]
+pub async fn list_worktrees(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<Vec<branch_tools::WorktreeInfo>, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    branch_tools::list_worktrees(&state.runner().await, &repo).await
+}
+
+#[tauri::command]
+pub async fn add_worktree(
+    state: State<'_, AppState>,
+    repo_id: String,
+    path: String,
+    start_point: String,
+    new_branch: Option<String>,
+) -> Result<(), AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    branch_tools::add_worktree(
+        &state.runner().await,
+        &repo,
+        &path,
+        &start_point,
+        new_branch.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn open_worktree_folder(
+    state: State<'_, AppState>,
+    repo_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let worktrees = branch_tools::list_worktrees(&state.runner().await, &repo).await?;
+    let target = Path::new(&path);
+    if !worktrees.iter().any(|entry| entry.path == path) || !target.is_dir() {
+        return Err(AppError::InvalidPath(
+            "This worktree folder is unavailable.".into(),
+        ));
+    }
+    open_with_system(target)
 }
 
 #[tauri::command]

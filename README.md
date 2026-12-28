@@ -56,6 +56,10 @@ With the [Gitea GitHub Theme add-on](https://github.com/mellnDE/gitea-github-the
 
 Review or change the destination, fetch URL, and optional push URL in GitGud before clicking **Clone & Track**. When both URLs are available, GitGud clones and fetches over HTTPS and sets the SSH URL as the push URL for `origin`. If a push URL is absent, Git uses the fetch URL. Git's local credential helper handles HTTPS authentication for private repositories.
 
+### Branch tools in Canary
+
+In **Branches, Remotes & Tags**, **Create & Publish** lets you choose a starting ref and a Push remote. Local branches without an upstream can also be published from the branch list. Use **Compare Branches** to review commits and open the pull request page for two fetched branches on the same host. **Reflog & Recovery** creates a local branch at a past HEAD entry. **Worktrees** lists working directories and can add one for an existing or new branch. See the [Canary branch tools plan](docs/canary-branch-tools.md).
+
 ### In-App Updates & Canary Channel
 
 Starting with **`v0.1.2`**, GitGud supports signed **in-app auto-updates** (**Settings → GitGud Updates**) for **macOS**, **Windows**, and **Linux (AppImage)**:

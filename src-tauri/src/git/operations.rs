@@ -1319,19 +1319,26 @@ pub async fn create_branch(
     checkout: bool,
 ) -> Result<(), AppError> {
     let name = name.trim();
-    if name.is_empty() {
-        return Err(AppError::InvalidInput(
-            "Branch name cannot be empty".to_string(),
-        ));
+    if name.is_empty() || name.starts_with('-') || name == "HEAD" {
+        return Err(AppError::InvalidInput("Enter a valid branch name.".into()));
     }
     let root = Path::new(&repo.path);
     let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    let reference = format!("refs/heads/{name}");
+    runner
+        .run_silent(root, &["check-ref-format", &reference], None, &[0])
+        .await?;
     let mut args = if checkout {
         vec!["checkout", "-b", name]
     } else {
         vec!["branch", name]
     };
     if let Some(sp) = start_point.map(str::trim).filter(|s| !s.is_empty()) {
+        if sp.starts_with('-') || sp.chars().any(|c| c.is_control()) {
+            return Err(AppError::InvalidInput(
+                "Choose a valid starting branch or commit.".into(),
+            ));
+        }
         args.push(sp);
     }
     runner.run(root, meta, &args, None).await?;

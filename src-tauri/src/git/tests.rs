@@ -1284,3 +1284,194 @@ fn test_strip_windows_verbatim_prefix() {
         "/Users/dev/projects/gitgud"
     );
 }
+
+#[tokio::test]
+async fn canary_branch_tools_cover_publish_compare_reflog_and_worktrees() {
+    use crate::git::branch_tools;
+
+    let dir = TempDir::new().unwrap();
+    let work = dir.path().join("repo");
+    let remote = dir.path().join("server.git");
+    fs::create_dir(&work).unwrap();
+    fs::create_dir(&remote).unwrap();
+    let runner = GitRunner::with_options("git".into(), None, false, String::new());
+    setup_repo_with_identity(&runner, &work).await;
+    runner
+        .run(&remote, None, &["init", "--bare"], None)
+        .await
+        .unwrap();
+    let repo = TrackedRepo {
+        id: "tools".into(),
+        name: "repo".into(),
+        path: work.to_string_lossy().into_owned(),
+        pinned: false,
+        color: String::new(),
+        added_at: 0,
+    };
+    runner
+        .run(
+            &work,
+            None,
+            &["remote", "add", "review", remote.to_str().unwrap()],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["commit", "--allow-empty", "-m", "Base commit"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(&work, None, &["tag", "base"], None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["commit", "--allow-empty", "-m", "Head commit"],
+            None,
+        )
+        .await
+        .unwrap();
+
+    branch_tools::publish_branch(
+        &runner,
+        &repo,
+        "topic/published",
+        "review",
+        Some("HEAD"),
+        false,
+    )
+    .await
+    .unwrap();
+    let upstream = runner
+        .run_silent(
+            &work,
+            &["rev-parse", "--abbrev-ref", "topic/published@{upstream}"],
+            None,
+            &[0],
+        )
+        .await
+        .unwrap();
+    assert_eq!(upstream.stdout.trim(), "review/topic/published");
+    branch_tools::publish_branch(&runner, &repo, "topic/published", "review", None, false)
+        .await
+        .unwrap();
+
+    runner
+        .run(
+            &work,
+            None,
+            &["push", "review", "base:refs/heads/occupied"],
+            None,
+        )
+        .await
+        .unwrap();
+    let rejected =
+        branch_tools::publish_branch(&runner, &repo, "occupied", "review", Some("HEAD"), false)
+            .await;
+    assert!(rejected
+        .unwrap_err()
+        .to_string()
+        .contains("Local branch 'occupied' was created"));
+    let remote_tip = runner
+        .run_silent(&remote, &["rev-parse", "refs/heads/occupied"], None, &[0])
+        .await
+        .unwrap();
+    let local_base = runner
+        .run_silent(&work, &["rev-parse", "base"], None, &[0])
+        .await
+        .unwrap();
+    assert_eq!(remote_tip.stdout.trim(), local_base.stdout.trim());
+    assert!(runner
+        .run_silent(
+            &work,
+            &["show-ref", "--verify", "refs/heads/occupied"],
+            None,
+            &[0]
+        )
+        .await
+        .is_ok());
+
+    let result = branch_tools::compare_branches(&runner, &repo, "base", "topic/published")
+        .await
+        .unwrap();
+    let comparison = serde_json::to_value(result).unwrap();
+    assert_eq!(comparison["baseOnly"], 0);
+    assert_eq!(comparison["headOnly"], 1);
+    assert_eq!(comparison["commits"][0]["subject"], "Head commit");
+
+    let log = serde_json::to_value(
+        branch_tools::list_head_reflog(&runner, &repo)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let base_entry = log
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["message"].as_str().unwrap().contains("Base commit"))
+        .unwrap();
+    operations::create_branch(
+        &runner,
+        &repo,
+        "recover/base",
+        base_entry["sha"].as_str(),
+        false,
+    )
+    .await
+    .unwrap();
+    let recovery_tip = runner
+        .run_silent(&work, &["rev-parse", "recover/base"], None, &[0])
+        .await
+        .unwrap();
+    assert_eq!(recovery_tip.stdout.trim(), local_base.stdout.trim());
+
+    let linked = dir.path().join("second worktree");
+    branch_tools::add_worktree(
+        &runner,
+        &repo,
+        linked.to_str().unwrap(),
+        "recover/base",
+        None,
+    )
+    .await
+    .unwrap();
+    let another = dir.path().join("new worktree");
+    branch_tools::add_worktree(
+        &runner,
+        &repo,
+        another.to_str().unwrap(),
+        "base",
+        Some("topic/worktree"),
+    )
+    .await
+    .unwrap();
+    let trees = branch_tools::list_worktrees(&runner, &repo).await.unwrap();
+    assert_eq!(trees.len(), 3);
+    let tree = serde_json::to_value(
+        trees
+            .iter()
+            .find(|tree| tree.path.ends_with("second worktree"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(tree["branch"], "recover/base");
+    assert_eq!(tree["head"], local_base.stdout.trim());
+    assert!(branch_tools::add_worktree(
+        &runner,
+        &repo,
+        dir.path().join("duplicate").to_str().unwrap(),
+        "recover/base",
+        None
+    )
+    .await
+    .is_err());
+}

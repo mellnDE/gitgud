@@ -11,6 +11,11 @@ on:
         required: false
         type: string
         default: ""
+      prepare_only:
+        description: "Build and sign a new canary draft without updating the public channel"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -211,7 +216,7 @@ jobs:
 
   publish-canary:
     name: Publish Canary Release & Rolling Channel Manifest
-    if: always() && needs.prepare-canary.result == 'success' && (needs.build.result == 'success' || (inputs.publish_draft != '' && needs.build.result == 'skipped'))
+    if: always() && inputs.prepare_only != true && needs.prepare-canary.result == 'success' && (needs.build.result == 'success' || (inputs.publish_draft != '' && needs.build.result == 'skipped'))
     needs: [prepare-canary, build]
     runs-on: ubuntu-latest
     steps:

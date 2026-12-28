@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, GitBranch, GitMerge, Globe, KeyRound, Pencil, Plus, Tag, Trash2, Upload } from 'lucide-react';
+import { CompareBranches, ReflogPanel, WorktreePanel } from './BranchTools';
+import { PublishBranchModal } from '../modals/PublishBranchModal';
 import { isSshRemoteUrl, RemoteUrlsModal } from '../modals/RemoteUrlsModal';
 import { formatRelativeTime } from '../../lib/format';
 import { api, openExternalUrl } from '../../lib/tauri';
@@ -13,6 +15,7 @@ export function BranchesView() {
   const [remotes, setRemotes] = useState<RemoteInfo[]>([]);
   const [tags, setTags] = useState<TagInfo[]>([]);
 
+  const [publishTarget, setPublishTarget] = useState<string | true | null>(null);
   const [newBranch, setNewBranch] = useState('');
   const [renaming, setRenaming] = useState<BranchInfo | null>(null);
   const [branchName, setBranchName] = useState('');
@@ -123,6 +126,10 @@ export function BranchesView() {
               >
                 <Plus size={12} /> Create &amp; Checkout
               </button>
+              <button type="button" className="btn btn-sm"
+                disabled={!remotes.length || Boolean(busyAction)} onClick={() => setPublishTarget(true)}>
+                <Upload size={12} /> Create &amp; Publish
+              </button>
             </div>
           </div>
 
@@ -204,6 +211,10 @@ export function BranchesView() {
                         >
                           <Pencil size={12} />
                         </button>
+                        {!b.upstream && (
+                          <button type="button" className="btn btn-sm" disabled={!remotes.length || Boolean(busyAction)}
+                            onClick={() => setPublishTarget(b.name)}>Publish</button>
+                        )}
                         {!b.isCurrent && (
                           <>
                             <button
@@ -476,7 +487,19 @@ export function BranchesView() {
             </div>
           </section>
         )}
+        {activeRepoId && (
+          <>
+            <CompareBranches repoId={activeRepoId} branches={branches} remotes={remotes} />
+            <ReflogPanel repoId={activeRepoId} />
+            <WorktreePanel repoId={activeRepoId} branches={branches} />
+          </>
+        )}
       </div>
+      {publishTarget !== null && (
+        <PublishBranchModal existingBranch={typeof publishTarget === 'string' ? publishTarget : undefined}
+          branchName={typeof publishTarget === 'string' ? publishTarget : newBranch}
+          remotes={remotes} onClose={() => setPublishTarget(null)} onPublished={() => { setPublishTarget(null); setNewBranch(''); }} />
+      )}
       {activeRepoId && remoteEditor && (
         <RemoteUrlsModal repoId={activeRepoId} remote={remoteEditor === 'new' ? null : remoteEditor}
           onClose={() => setRemoteEditor(null)} />

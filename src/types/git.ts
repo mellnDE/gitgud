@@ -124,6 +124,27 @@ export interface BranchInfo {
   lastCommitTime: number;
 }
 
+export interface BranchComparison {
+  baseOnly: number;
+  headOnly: number;
+  commits: { sha: string; subject: string }[];
+}
+
+export interface ReflogEntry {
+  sha: string;
+  selector: string;
+  message: string;
+}
+
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  head: string | null;
+  bare: boolean;
+  locked: boolean;
+  prunable: boolean;
+}
+
 export interface RemoteInfo {
   name: string;
   fetchUrl: string;

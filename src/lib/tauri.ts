@@ -9,6 +9,7 @@ import type {
   AppConfig,
   AppSettings,
   BlameLine,
+  BranchComparison,
   BranchInfo,
   CommandLogEntry,
   CommitDetail,
@@ -16,6 +17,7 @@ import type {
   CustomCommandResult,
   DiffResult,
   DiscoveredRepo,
+  ReflogEntry,
   RemoteInfo,
   RepoBrowseOverview,
   RepoFileContent,
@@ -28,6 +30,7 @@ import type {
   TrackedRepo,
   UpdateCheckResult,
   WorkingTreeStatus,
+  WorktreeInfo,
 } from '../types/git';
 
 export function isTauri(): boolean {
@@ -191,6 +194,16 @@ export const api = {
     call<void>('checkout_branch', { repoId, name, trackRemote }),
   createBranch: (repoId: string, name: string, startPoint?: string, checkout = true) =>
     call<void>('create_branch', { repoId, name, startPoint, checkout }),
+  publishBranch: (repoId: string, name: string, remote: string, startPoint?: string, checkout = false) =>
+    call<void>('publish_branch', { repoId, name, remote, startPoint, checkout }),
+  compareBranches: (repoId: string, base: string, head: string) =>
+    call<BranchComparison>('compare_branches', { repoId, base, head }),
+  listHeadReflog: (repoId: string) => call<ReflogEntry[]>('list_head_reflog', { repoId }),
+  listWorktrees: (repoId: string) => call<WorktreeInfo[]>('list_worktrees', { repoId }),
+  addWorktree: (repoId: string, path: string, startPoint: string, newBranch?: string) =>
+    call<void>('add_worktree', { repoId, path, startPoint, newBranch }),
+  openWorktreeFolder: (repoId: string, path: string) =>
+    call<void>('open_worktree_folder', { repoId, path }),
   deleteBranch: (
     repoId: string,
     name: string,

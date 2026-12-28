@@ -944,6 +944,22 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       }
       emitLog(String(args.repoId), `git checkout -b ${args.name}`);
       return undefined as T;
+    case 'publish_branch': {
+      if (typeof args.startPoint === 'string') await mockInvoke('create_branch', args);
+      const branch = mockBranches.find((item) => item.name === args.name && !item.isRemote);
+      if (branch) branch.upstream = `${args.remote}/${args.name}`;
+      emitLog(String(args.repoId), `git push --set-upstream ${args.remote} ${args.name}`);
+      return undefined as T;
+    }
+    case 'compare_branches':
+      return { baseOnly: 0, headOnly: 1, commits: [{ sha: 'a8f31c2', subject: 'Branch tip commit' }] } as T;
+    case 'list_head_reflog':
+      return [{ sha: 'a8f31c2', selector: 'HEAD@{0}', message: 'commit: Branch tip commit' }] as T;
+    case 'list_worktrees':
+      return [] as T;
+    case 'add_worktree':
+    case 'open_worktree_folder':
+      return undefined as T;
     case 'delete_branch':
       mockBranches = mockBranches.filter((b) => b.name !== args.name || b.isRemote !== Boolean(args.isRemote));
       emitLog(String(args.repoId), args.isRemote
