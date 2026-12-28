@@ -174,9 +174,19 @@ jobs:
           retryAttempts: 2
           args: --target aarch64-apple-darwin
 
-      - name: Verify the Apple Silicon binary architecture
+      - name: Verify the packaged Apple Silicon binary
         if: matrix.second_target == 'aarch64-apple-darwin'
-        run: lipo -verify_arch arm64 src-tauri/target/aarch64-apple-darwin/release/gitgud
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANARY_TAG: ${{ needs.prepare-canary.outputs.tag }}
+          CANARY_VERSION: ${{ needs.prepare-canary.outputs.version }}
+        run: |
+          set -euo pipefail
+          check_dir="$(mktemp -d)"
+          archive="GitGud_${CANARY_VERSION}_aarch64.app.tar.gz"
+          gh release download "$CANARY_TAG" --pattern "$archive" --dir "$check_dir"
+          tar -xzf "$check_dir/$archive" -C "$check_dir" GitGud.app/Contents/MacOS/gitgud
+          lipo -verify_arch arm64 "$check_dir/GitGud.app/Contents/MacOS/gitgud"
 
   publish-canary:
     name: Publish Canary Release & Rolling Channel Manifest
