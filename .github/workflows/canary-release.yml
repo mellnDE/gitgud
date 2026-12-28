@@ -77,14 +77,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - label: macOS Apple Silicon (arm64)
-            # Xcode can target arm64 on the Intel runner when arm64 runners are scarce.
-            platform: macos-15-intel
-            target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin
-          - label: macOS Intel (x64)
+          # Build both architectures on one host so release publishing needs only one macOS runner.
+          - label: macOS (Intel and Apple Silicon)
             platform: macos-15-intel
             target: x86_64-apple-darwin
+            second_target: aarch64-apple-darwin
             args: --target x86_64-apple-darwin
           - label: Windows (x64)
             platform: windows-latest
@@ -121,7 +118,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.second_target && format('{0},{1}', matrix.target, matrix.second_target) || matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
@@ -164,8 +161,21 @@ jobs:
           retryAttempts: 2
           args: ${{ matrix.args }}
 
+      - name: Build and upload Apple Silicon canary bundles
+        if: matrix.second_target == 'aarch64-apple-darwin'
+        uses: tauri-apps/tauri-action@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          releaseId: ${{ needs.prepare-canary.outputs.release_id }}
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: true
+          retryAttempts: 2
+          args: --target aarch64-apple-darwin
+
       - name: Verify the Apple Silicon binary architecture
-        if: matrix.target == 'aarch64-apple-darwin'
+        if: matrix.second_target == 'aarch64-apple-darwin'
         run: lipo -verify_arch arm64 src-tauri/target/aarch64-apple-darwin/release/gitgud
 
   publish-canary:
