@@ -90,6 +90,34 @@ export async function subscribeEvents(handlers: {
   return () => unlisteners.forEach((u) => u());
 }
 
+export interface RepoImport {
+  fetchUrl: string;
+  pushUrl: string | null;
+  homeDir: string | null;
+}
+
+export async function subscribeRepoImports(
+  onImport: (request: RepoImport) => void,
+  signal: AbortSignal,
+): Promise<UnlistenFn> {
+  if (!isTauri()) return () => {};
+  const take = async () => {
+    if (signal.aborted) return;
+    const request = await invoke<RepoImport | null>('take_repo_import');
+    if (request) onImport(request);
+  };
+  const unlisten = await listen('repo-import-pending', () => {
+    void take().catch(console.error);
+  });
+  try {
+    await take();
+    return unlisten;
+  } catch (error) {
+    unlisten();
+    throw error;
+  }
+}
+
 export const api = {
   getConfig: () => call<AppConfig>('get_config'),
   updateSettings: (settings: AppSettings) => call<AppSettings>('update_settings', { settings }),
@@ -104,8 +132,8 @@ export const api = {
   reorderRepos: (repoIds: string[]) => call<TrackedRepo[]>('reorder_repos', { repoIds }),
   scanDirectory: (rootPath: string, maxDepth = 3) =>
     call<DiscoveredRepo[]>('scan_directory', { rootPath, maxDepth }),
-  cloneRepository: (url: string, destPath: string, customName?: string) =>
-    call<TrackedRepo>('clone_repository', { url, destPath, customName }),
+  cloneRepository: (url: string, destPath: string, customName?: string, pushUrl?: string) =>
+    call<TrackedRepo>('clone_repository', { url, destPath, customName, pushUrl }),
   initRepository: (params: {
     path: string;
     defaultBranch?: string;

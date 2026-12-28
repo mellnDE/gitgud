@@ -15,6 +15,40 @@ use crate::git::parsers::{
 use crate::git::runner::{parse_shell_args, GitRunner};
 use crate::models::{ActivityCommitBrief, AppSettings, RefBadge, TrackedRepo};
 
+#[tokio::test]
+async fn clone_preserves_separate_fetch_and_push_urls() {
+    let dir = TempDir::new().unwrap();
+    let runner = GitRunner::with_options("git".into(), None, false, String::new());
+    let source = dir.path().join("source.git");
+    let source_url = source.to_str().unwrap();
+    runner
+        .run(dir.path(), None, &["init", "--bare", source_url], None)
+        .await
+        .unwrap();
+
+    let destination = dir.path().join("my projects").join("imported");
+    let push = "ssh://git@forge.example:2222/team/project.git";
+    operations::clone_repo(&runner, source_url, &destination, Some(push))
+        .await
+        .unwrap();
+
+    let fetch_url = runner
+        .run(&destination, None, &["remote", "get-url", "origin"], None)
+        .await
+        .unwrap();
+    let push_url = runner
+        .run(
+            &destination,
+            None,
+            &["remote", "get-url", "--push", "origin"],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetch_url.stdout.trim(), source_url);
+    assert_eq!(push_url.stdout.trim(), push);
+}
+
 #[test]
 fn test_parse_status_v2_full() {
     let raw = concat!(
@@ -272,7 +306,7 @@ async fn test_end_to_end_git_workflow_and_conflicts() {
         .unwrap();
 
     // Clone into `other`, push a commit to create behind=1 after fetch
-    operations::clone_repo(&runner, &bare_str, &other_path)
+    operations::clone_repo(&runner, &bare_str, &other_path, None)
         .await
         .unwrap();
     runner

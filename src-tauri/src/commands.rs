@@ -285,10 +285,25 @@ pub async fn clone_repository(
     url: String,
     dest_path: String,
     custom_name: Option<String>,
+    push_url: Option<String>,
 ) -> Result<TrackedRepo, AppError> {
     let runner = state.runner().await;
-    let cloned_path =
-        operations::clone_repo(&runner, &url, std::path::Path::new(&dest_path)).await?;
+    let dest = std::path::Path::new(&dest_path);
+    if let Some(existing) = {
+        let canonical = operations::canonicalize_clean(dest);
+        let path = canonical.to_string_lossy();
+        let cfg = state.config.read().await;
+        cfg.repos
+            .iter()
+            .find(|repo| operations::strip_windows_verbatim_prefix(&repo.path) == path)
+            .cloned()
+    } {
+        if dest.is_dir() {
+            operations::validate_repo(&runner, dest).await?;
+            return Ok(existing);
+        }
+    }
+    let cloned_path = operations::clone_repo(&runner, &url, dest, push_url.as_deref()).await?;
     let profiles = state.config.read().await.settings.identity_profiles.clone();
     let _ = operations::apply_matching_host_profile(
         &runner,

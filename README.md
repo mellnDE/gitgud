@@ -50,6 +50,12 @@ In **Branches & Remotes**, edit a remote and choose **Suggest HTTPS for fetch**.
 
 Leave **Include SSH remotes in background auto-fetch** off to skip SSH fetches while still fetching split remotes over HTTPS. Pushes use SSH and still follow your SSH agent's approval rules.
 
+### Import from Gitea in Firefox
+
+With the [Gitea GitHub Theme add-on](https://github.com/mellnDE/gitea-github-theme-firefox/releases) installed, open a repository on Gitea and choose **Code → Open with GitGud**. On Linux, launch GitGud once after installation to register the link.
+
+Review or change the destination, fetch URL, and optional push URL in GitGud before clicking **Clone & Track**. When both URLs are available, GitGud clones and fetches over HTTPS and sets the SSH URL as the push URL for `origin`. If a push URL is absent, Git uses the fetch URL. Git's local credential helper handles HTTPS authentication for private repositories.
+
 ### In-App Updates & Canary Channel
 
 Starting with **`v0.1.2`**, GitGud supports signed **in-app auto-updates** (**Settings → GitGud Updates**) for **macOS**, **Windows**, and **Linux (AppImage)**:

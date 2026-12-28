@@ -1,14 +1,38 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, FolderOpen, KeyRound, X } from 'lucide-react';
-import { api, pickDirectory } from '../../lib/tauri';
+import { dirname, join, isAbsolute } from '@tauri-apps/api/path';
+import { api, detectPlatform, isTauri, pickDirectory, subscribeRepoImports, type RepoImport } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { DiscoveredRepo, SshTestResult } from '../../types/git';
+
+const cloneParentKey = 'gitgud:last-clone-parent';
+
+function cloneFolderName(url: string): string {
+  const name = url.trim().replace(/\/+$/, '').split(/[/:]/).pop()?.replace(/\.git$/, '') ?? '';
+  const safe = name.replace(/[^\p{L}\p{N}_.-]/gu, '_').replace(/^\.+|\.+$/g, '').slice(0, 100);
+  return safe && !/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(safe) ? safe : 'cloned-repo';
+}
+
+function suggestedDestination(parent: string | null, url: string): string {
+  if (!parent) return '';
+  const separator = detectPlatform() === 'windows' ? '\\' : '/';
+  return parent.replace(/[\\/]$/, '') + separator + cloneFolderName(url);
+}
+
+function normalizedPath(path: string): string {
+  const trimmed = path.trim();
+  return detectPlatform() === 'windows'
+    ? trimmed.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+    : trimmed.replace(/\/+$/, '');
+}
 
 export function AddRepoModal() {
   const {
     addRepoModalOpen,
     addRepoInitialTab,
     closeAddRepoModal,
+    openAddRepoModal,
+    repos,
     refreshSummaries,
     refreshCombinedActivity,
     selectRepo,
@@ -29,6 +53,8 @@ export function AddRepoModal() {
 
   // Clone tab
   const [cloneUrl, setCloneUrl] = useState('');
+  const [clonePushUrl, setClonePushUrl] = useState('');
+  const [pendingImport, setPendingImport] = useState<RepoImport | null>(null);
   const [cloneDest, setCloneDest] = useState('');
   const [testingSsh, setTestingSsh] = useState(false);
   const [sshTestResult, setSshTestResult] = useState<SshTestResult | null>(null);
@@ -53,7 +79,38 @@ export function AddRepoModal() {
     }
   }, [addRepoModalOpen, addRepoInitialTab]);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    const subscription = subscribeRepoImports((request) => {
+      if (!controller.signal.aborted) setPendingImport(request);
+    }, controller.signal);
+    void subscription.catch(console.error);
+    return () => {
+      controller.abort();
+      void subscription.then((unlisten) => unlisten(), () => {});
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!pendingImport || busy || testingSsh) return;
+    let parent = pendingImport.homeDir;
+    try {
+      parent = localStorage.getItem(cloneParentKey) || parent;
+    } catch {
+      // The dialog also works when local storage is unavailable.
+    }
+    openAddRepoModal('clone');
+    setTab('clone');
+    setCloneUrl(pendingImport.fetchUrl);
+    setClonePushUrl(pendingImport.pushUrl ?? '');
+    setCloneDest(suggestedDestination(parent, pendingImport.fetchUrl));
+    setSshTestResult(null);
+    setPendingImport(null);
+  }, [busy, openAddRepoModal, pendingImport, testingSsh]);
+
   if (!addRepoModalOpen) return null;
+  const existingClone = repos.find((repo) => normalizedPath(repo.path) === normalizedPath(cloneDest));
+  const cloneSshUrl = clonePushUrl.trim() || cloneUrl.trim();
 
   const afterAdd = async (repoId: string) => {
     const cfg = await api.getConfig();
@@ -118,9 +175,21 @@ export function AddRepoModal() {
     if (!cloneUrl.trim() || !cloneDest.trim()) return;
     setBusy(true);
     try {
-      const repo = await api.cloneRepository(cloneUrl.trim(), cloneDest.trim());
-      pushToast('success', `Cloned ${repo.name}`);
+      const repo = existingClone ?? await api.cloneRepository(
+        cloneUrl.trim(), cloneDest.trim(), undefined, clonePushUrl.trim() || undefined,
+      );
+      try {
+        if (isTauri() && await isAbsolute(repo.path)) {
+          localStorage.setItem(cloneParentKey, await dirname(repo.path));
+        }
+      } catch {
+        // Remembering the destination is optional.
+      }
+      pushToast('success', `${existingClone ? 'Opened' : 'Cloned'} ${repo.name}`);
       await afterAdd(repo.id);
+      setCloneUrl('');
+      setClonePushUrl('');
+      setCloneDest('');
     } catch (err) {
       pushToast('error', String(err));
     } finally {
@@ -156,15 +225,23 @@ export function AddRepoModal() {
 
   const isSshUrl = (url: string) => {
     const t = url.trim();
-    return t.startsWith('git@') || t.startsWith('ssh://');
+    return /^[\w.-]+@[\w.-]+:/.test(t) || t.startsWith('ssh://');
+  };
+
+  const dismiss = () => {
+    if (busy) return;
+    setCloneUrl('');
+    setClonePushUrl('');
+    setCloneDest('');
+    closeAddRepoModal();
   };
 
   return (
-    <div className="modal-backdrop" onClick={closeAddRepoModal}>
+    <div className="modal-backdrop" onClick={dismiss}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 className="modal-title">Add Repository</h2>
-          <button type="button" className="icon-btn" onClick={closeAddRepoModal}>
+          <button type="button" className="icon-btn" aria-label="Close Add Repository" onClick={dismiss}>
             <X size={15} />
           </button>
         </div>
@@ -302,7 +379,7 @@ export function AddRepoModal() {
           {tab === 'clone' && (
             <>
               <label className="field-label">
-                Remote Repository URL (HTTPS or SSH)
+                Clone & Fetch URL
                 <div className="row">
                   <input
                     className="input"
@@ -314,7 +391,7 @@ export function AddRepoModal() {
                       setSshTestResult(null);
                     }}
                   />
-                  {isSshUrl(cloneUrl) && (
+                  {isSshUrl(cloneSshUrl) && (
                     <button
                       type="button"
                       className="btn"
@@ -322,7 +399,7 @@ export function AddRepoModal() {
                       onClick={async () => {
                         setTestingSsh(true);
                         try {
-                          const res = await api.testSshConnection(cloneUrl.trim());
+                          const res = await api.testSshConnection(cloneSshUrl);
                           setSshTestResult(res);
                         } catch (err) {
                           pushToast('error', String(err));
@@ -336,6 +413,18 @@ export function AddRepoModal() {
                     </button>
                   )}
                 </div>
+              </label>
+              <label className="field-label">
+                Push URL (optional)
+                <input
+                  className="input"
+                  placeholder="Defaults to the clone & fetch URL"
+                  value={clonePushUrl}
+                  onChange={(e) => {
+                    setClonePushUrl(e.target.value);
+                    setSshTestResult(null);
+                  }}
+                />
               </label>
               {sshTestResult && (
                 <div
@@ -381,12 +470,9 @@ export function AddRepoModal() {
                     onClick={async () => {
                       const p = await pickDirectory('Select Destination Parent Folder');
                       if (p) {
-                        const guess = cloneUrl
-                          .trim()
-                          .split('/')
-                          .pop()
-                          ?.replace(/\.git$/, '') || 'cloned-repo';
-                        setCloneDest(`${p}/${guess}`);
+                        setCloneDest(isTauri()
+                          ? await join(p, cloneFolderName(cloneUrl))
+                          : suggestedDestination(p, cloneUrl));
                       }
                     }}
                   >
@@ -529,7 +615,7 @@ export function AddRepoModal() {
         </div>
 
         <div className="modal-footer">
-          <button type="button" className="btn" onClick={closeAddRepoModal}>
+          <button type="button" className="btn" onClick={dismiss}>
             Cancel
           </button>
           {tab === 'local' && (
@@ -554,7 +640,7 @@ export function AddRepoModal() {
               disabled={busy || !cloneUrl.trim() || !cloneDest.trim()}
               onClick={handleClone}
             >
-              {busy ? 'Cloning…' : 'Clone & Track'}
+              {busy ? 'Working…' : existingClone ? 'Open Existing Repository' : 'Clone & Track'}
             </button>
           )}
           {tab === 'init' && (

@@ -195,20 +195,27 @@ pub async fn clone_repo(
     runner: &GitRunner,
     url: &str,
     dest_dir: &Path,
+    push_url: Option<&str>,
 ) -> Result<String, AppError> {
     let url = url.trim();
-    if url.is_empty() {
-        return Err(AppError::InvalidInput(
-            "Remote URL cannot be empty".to_string(),
-        ));
+    validate_remote_url(url)?;
+    let push_url = push_url.map(str::trim).filter(|url| !url.is_empty());
+    let dest_dir = std::path::absolute(dest_dir)?;
+    let parent = dest_dir
+        .parent()
+        .ok_or_else(|| AppError::InvalidInput("Select a repository destination folder.".into()))?;
+    let dest_str = dest_dir.to_string_lossy();
+    let mut args = vec!["clone"];
+    let push_config;
+    if let Some(push_url) = push_url {
+        validate_remote_url(push_url)?;
+        push_config = format!("remote.origin.pushurl={push_url}");
+        args.extend(["--origin", "origin", "--config", &push_config]);
     }
-    let parent = dest_dir.parent().unwrap_or_else(|| Path::new("."));
+    args.extend(["--", url, &dest_str]);
     fs::create_dir_all(parent)?;
-    let dest_str = dest_dir.to_string_lossy().to_string();
-    runner
-        .run(parent, None, &["clone", "--", url, &dest_str], None)
-        .await?;
-    let canonical = canonicalize_clean(dest_dir);
+    runner.run(parent, None, &args, None).await?;
+    let canonical = canonicalize_clean(&dest_dir);
     Ok(canonical.to_string_lossy().to_string())
 }
 

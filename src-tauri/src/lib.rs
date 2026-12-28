@@ -1,6 +1,7 @@
 mod commands;
 mod git;
 mod models;
+mod repo_import;
 mod store;
 mod updater;
 mod watcher;
@@ -21,7 +22,17 @@ use crate::watcher::RepoWatcher;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _, _| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.show();
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    builder
+        .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
@@ -59,6 +70,8 @@ pub fn run() {
                 }
                 let _ = win.show();
             }
+
+            repo_import::setup(app.handle());
 
             // Forward git command logs to frontend and keep bounded ring buffer for diagnostics
             let handle_for_logs = app.handle().clone();
@@ -157,6 +170,7 @@ pub fn run() {
             commands::reorder_repos,
             commands::scan_directory,
             commands::clone_repository,
+            repo_import::take_repo_import,
             commands::init_repository,
             commands::watch_repo,
             commands::get_working_tree,
