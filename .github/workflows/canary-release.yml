@@ -78,7 +78,8 @@ jobs:
       matrix:
         include:
           - label: macOS Apple Silicon (arm64)
-            platform: macos-latest
+            # Xcode can target arm64 on the Intel runner when arm64 runners are scarce.
+            platform: macos-15-intel
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin
           - label: macOS Intel (x64)
@@ -162,6 +163,10 @@ jobs:
           uploadUpdaterSignatures: true
           retryAttempts: 2
           args: ${{ matrix.args }}
+
+      - name: Verify the Apple Silicon binary architecture
+        if: matrix.target == 'aarch64-apple-darwin'
+        run: lipo -verify_arch arm64 src-tauri/target/aarch64-apple-darwin/release/gitgud
 
   publish-canary:
     name: Publish Canary Release & Rolling Channel Manifest
