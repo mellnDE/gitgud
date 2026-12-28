@@ -29,6 +29,7 @@ pub struct GitRunner {
     ssh_agent_socket: String,
     cancel_rx: Option<watch::Receiver<u64>>,
     network_timeout_override: Option<Duration>,
+    non_interactive_credentials: bool,
 }
 
 enum WaitOutcome {
@@ -56,6 +57,7 @@ impl GitRunner {
             ssh_agent_socket,
             cancel_rx: None,
             network_timeout_override: None,
+            non_interactive_credentials: false,
         }
     }
 
@@ -69,6 +71,11 @@ impl GitRunner {
         self
     }
 
+    pub fn with_non_interactive_credentials(mut self) -> Self {
+        self.non_interactive_credentials = true;
+        self
+    }
+
     pub fn ssh_agent_socket(&self) -> &str {
         &self.ssh_agent_socket
     }
@@ -78,7 +85,7 @@ impl GitRunner {
             if let Some(override_dur) = self.network_timeout_override {
                 return override_dur;
             }
-            match args.first().copied() {
+            match git_subcommand(args) {
                 Some("clone") => Duration::from_secs(300),
                 Some("pull" | "push") => Duration::from_secs(90),
                 _ => Duration::from_secs(45),
@@ -201,6 +208,10 @@ impl GitRunner {
             .arg("color.ui=never")
             .arg("-c")
             .arg("core.pager=cat");
+
+        if self.non_interactive_credentials {
+            cmd.env("GCM_INTERACTIVE", "never");
+        }
 
         if inject_ssh_opts {
             let ssh_bin = ssh_env::preferred_ssh_binary();
@@ -472,9 +483,16 @@ async fn kill_process_tree(child: &mut tokio::process::Child) {
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
 }
 
+fn git_subcommand<'a>(mut args: &[&'a str]) -> Option<&'a str> {
+    while let ["-c", _, rest @ ..] = args {
+        args = rest;
+    }
+    args.first().copied()
+}
+
 fn is_network_git_cmd(args: &[&str]) -> bool {
     matches!(
-        args.first().copied(),
+        git_subcommand(args),
         Some("clone" | "fetch" | "pull" | "push" | "ls-remote")
     )
 }

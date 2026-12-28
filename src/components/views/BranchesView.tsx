@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink, GitBranch, GitMerge, Globe, KeyRound, Pencil, Plus, Tag, Trash2, Upload } from 'lucide-react';
+import { isSshRemoteUrl, RemoteUrlsModal } from '../modals/RemoteUrlsModal';
 import { formatRelativeTime } from '../../lib/format';
 import { api, openExternalUrl } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
@@ -15,8 +16,7 @@ export function BranchesView() {
   const [newBranch, setNewBranch] = useState('');
   const [renaming, setRenaming] = useState<BranchInfo | null>(null);
   const [branchName, setBranchName] = useState('');
-  const [newRemoteName, setNewRemoteName] = useState('');
-  const [newRemoteUrl, setNewRemoteUrl] = useState('');
+  const [remoteEditor, setRemoteEditor] = useState<RemoteInfo | 'new' | null>(null);
   const [newTagName, setNewTagName] = useState('');
   const [newTagMsg, setNewTagMsg] = useState('');
 
@@ -266,7 +266,7 @@ export function BranchesView() {
                   <div className="row-between">
                     <span className="mono" style={{ fontWeight: 600 }}>{r.name}</span>
                     <div className="row" style={{ gap: 4 }}>
-                      {(r.fetchUrl.startsWith('git@') || r.fetchUrl.startsWith('ssh://')) && (
+                      {(isSshRemoteUrl(r.pushUrl) || isSshRemoteUrl(r.fetchUrl)) && (
                         <button
                           type="button"
                           className="icon-btn"
@@ -274,7 +274,7 @@ export function BranchesView() {
                           title="Test SSH connection & account"
                           onClick={async () => {
                             try {
-                              const res = await api.testSshConnection(r.fetchUrl);
+                              const res = await api.testSshConnection(isSshRemoteUrl(r.pushUrl) ? r.pushUrl : r.fetchUrl);
                               pushToast(
                                 res.authenticated ? 'success' : 'error',
                                 res.authenticated
@@ -291,6 +291,11 @@ export function BranchesView() {
                           <KeyRound size={12} />
                         </button>
                       )}
+                      <button type="button" className="icon-btn" style={{ width: 24, height: 24 }}
+                        title="Edit remote URLs" aria-label={`Edit remote ${r.name}`}
+                        onClick={() => setRemoteEditor(r)}>
+                        <Pencil size={12} />
+                      </button>
                       {r.webUrl && (
                         <button
                           type="button"
@@ -322,46 +327,22 @@ export function BranchesView() {
                     </div>
                   </div>
                   <div className="mono muted truncate" style={{ fontSize: 11, marginTop: 2 }}>
-                    {r.fetchUrl}
+                    Fetch: {r.fetchUrl}
                   </div>
+                  {r.pushUrl && r.pushUrl !== r.fetchUrl && (
+                    <div className="mono muted truncate" style={{ fontSize: 11, marginTop: 2 }}>
+                      Push: {r.pushUrl}{r.explicitPushUrls.length > 1 && ` (+${r.explicitPushUrls.length - 1})`}
+                    </div>
+                  )}
                 </div>
               ))}
               {remotes.length === 0 && (
                 <div className="muted" style={{ fontSize: 12 }}>No remotes linked yet.</div>
               )}
             </div>
-            <div className="row" style={{ gap: 6, flexWrap: 'wrap' }}>
-              <input
-                className="input"
-                style={{ height: 28, width: 90 }}
-                placeholder="origin"
-                value={newRemoteName}
-                onChange={(e) => setNewRemoteName(e.target.value)}
-              />
-              <input
-                className="input"
-                style={{ height: 28, flex: 1, minWidth: 180 }}
-                placeholder="git@github.com:user/repo.git"
-                value={newRemoteUrl}
-                onChange={(e) => setNewRemoteUrl(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                disabled={!newRemoteName.trim() || !newRemoteUrl.trim()}
-                onClick={async () => {
-                  const ok = await runRepoAction(
-                    'add-remote',
-                    (id) => api.addRemote(id, newRemoteName.trim(), newRemoteUrl.trim()),
-                    `Linked remote ${newRemoteName.trim()}`,
-                  );
-                  if (ok) {
-                    setNewRemoteName('');
-                    setNewRemoteUrl('');
-                  }
-                }}
-              >
-                Add
+            <div>
+              <button type="button" className="btn btn-sm" onClick={() => setRemoteEditor('new')}>
+                <Plus size={12} /> Add remote
               </button>
             </div>
           </section>
@@ -496,6 +477,10 @@ export function BranchesView() {
           </section>
         )}
       </div>
+      {activeRepoId && remoteEditor && (
+        <RemoteUrlsModal repoId={activeRepoId} remote={remoteEditor === 'new' ? null : remoteEditor}
+          onClose={() => setRemoteEditor(null)} />
+      )}
     </div>
   );
 }

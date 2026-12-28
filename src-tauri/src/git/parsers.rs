@@ -544,40 +544,60 @@ pub fn parse_remote_endpoint(url: &str) -> RemoteEndpoint {
         };
     }
 
-    if let Some(rest) = trimmed.strip_prefix("ssh://") {
-        let (authority, path_part) = match rest.split_once('/') {
-            Some((a, p)) => (a, Some(p.to_string())),
-            None => (rest, None),
-        };
-        let (ssh_user, host_port) = match authority.split_once('@') {
-            Some((u, h)) => (Some(u.to_string()), h),
-            None => (Some("git".to_string()), authority),
-        };
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((h, p)) => match p.parse::<u16>() {
-                Ok(num) => (h, Some(num)),
-                Err(_) => (host_port, None),
-            },
-            None => (host_port, None),
-        };
+    if ["ssh://", "git+ssh://", "ssh+git://"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+    {
+        let parsed = reqwest::Url::parse(trimmed).ok();
         return RemoteEndpoint {
             transport: "ssh".to_string(),
-            host: (!host.is_empty()).then(|| host.to_string()),
-            path: path_part,
-            ssh_user,
-            port,
+            host: parsed
+                .as_ref()
+                .and_then(|url| url.host_str().map(str::to_owned)),
+            path: parsed
+                .as_ref()
+                .and_then(|url| url.path().strip_prefix('/').map(str::to_owned)),
+            ssh_user: parsed.as_ref().map(|url| {
+                if url.username().is_empty() {
+                    "git".to_string()
+                } else {
+                    url.username().to_string()
+                }
+            }),
+            port: parsed.as_ref().and_then(reqwest::Url::port),
         };
     }
 
-    // SCP-like SSH syntax: user@host:org/repo.git (excluding Windows drive paths like C:\...)
-    if let Some((user_host, path)) = trimmed.split_once(':') {
-        if let Some((user, host)) = user_host.split_once('@') {
-            if !user.is_empty() && !host.is_empty() && !user_host.contains('/') {
+    // Git treats a colon before any slash as SCP syntax, including SSH aliases without a user.
+    if !trimmed.contains("://") && (!trimmed.contains("::") || trimmed.contains("]:")) {
+        let separator = if let Some(bracket) = trimmed.find('[') {
+            let authority = &trimmed[..bracket];
+            if authority.is_empty() || authority.ends_with('@') {
+                trimmed[bracket..]
+                    .find("]:")
+                    .map(|index| bracket + index + 1)
+            } else {
+                trimmed.find(':')
+            }
+        } else {
+            trimmed.find(':')
+        };
+        if let Some(separator) = separator {
+            let authority = &trimmed[..separator];
+            let path = &trimmed[separator + 1..];
+            let windows_drive = authority.len() == 1
+                && authority.as_bytes()[0].is_ascii_alphabetic()
+                && (cfg!(windows) || path.starts_with(['/', '\\']));
+            if !windows_drive && !authority.is_empty() && !authority.contains(['/', '\\']) {
+                let (ssh_user, host) = authority
+                    .rsplit_once('@')
+                    .map(|(user, host)| (Some(user.to_string()), host))
+                    .unwrap_or((None, authority));
                 return RemoteEndpoint {
                     transport: "ssh".to_string(),
-                    host: Some(host.to_string()),
+                    host: (!host.is_empty()).then(|| host.to_string()),
                     path: (!path.is_empty()).then(|| path.to_string()),
-                    ssh_user: Some(user.to_string()),
+                    ssh_user,
                     port: None,
                 };
             }
@@ -591,6 +611,32 @@ pub fn parse_remote_endpoint(url: &str) -> RemoteEndpoint {
         ssh_user: None,
         port: None,
     }
+}
+
+/// An editable guess. SSH ports and login names do not describe the HTTPS endpoint.
+pub fn suggest_https_fetch_url(ssh_url: &str) -> Option<String> {
+    let endpoint = parse_remote_endpoint(ssh_url);
+    if endpoint.transport != "ssh" {
+        return None;
+    }
+    let host = endpoint.host?;
+    let path = endpoint.path?;
+    let path = path.trim_start_matches('/');
+    if path.is_empty() || path.starts_with('~') || path.contains(['?', '#', '\\']) {
+        return None;
+    }
+    let mut url = reqwest::Url::parse(&format!("https://{host}/")).ok()?;
+    if url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.set_path(&format!("/{path}"));
+    Some(url.into())
 }
 
 /// Parses output of `git config --show-scope --get <key>` into `(scope, value)`.

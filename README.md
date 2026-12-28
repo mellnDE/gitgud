@@ -44,6 +44,12 @@ GitGud uses your system `git` installation so your existing SSH keys, GPG commit
 - **Automatic SSH Agent Discovery**: On macOS and Linux, GitGud imports `SSH_AUTH_SOCK` and `PATH` from your login shell and auto-detects running sockets from **Bitwarden**, **1Password**, **Secretive**, **GNOME Keyring**, and **GPG Agent** (selectable under **Settings → SSH Agent**). On Windows, GitGud uses `C:\Windows\System32\OpenSSH\ssh.exe` when available so named-pipe agents (Bitwarden / 1Password / OpenSSH) work out of the box.
 - **SSH Host Keys**: New SSH host keys are accepted automatically on first connection (`StrictHostKeyChecking=accept-new`) while still blocking changed keys (configurable in **Settings**).
 
+### Fetch over HTTPS and push over SSH
+
+In **Branches & Remotes**, edit a remote and choose **Suggest HTTPS for fetch**. Compare the suggested URL with the HTTPS clone URL from your Git host. GitGud keeps the SSH Push URL, and you can test HTTPS read access before saving. Private repositories need HTTPS credentials that your Git credential helper can supply.
+
+Leave **Include SSH remotes in background auto-fetch** off to skip SSH fetches while still fetching split remotes over HTTPS. Pushes use SSH and still follow your SSH agent's approval rules.
+
 ### In-App Updates & Canary Channel
 
 Starting with **`v0.1.2`**, GitGud supports signed **in-app auto-updates** (**Settings → GitGud Updates**) for **macOS**, **Windows**, and **Linux (AppImage)**:

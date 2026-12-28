@@ -149,10 +149,14 @@ export const api = {
   pushRepo: (repoId: string, setUpstream = false, forceWithLease = false) =>
     call<string>('push_repo', { repoId, setUpstream, forceWithLease }),
   listRemotes: (repoId: string) => call<RemoteInfo[]>('list_remotes', { repoId }),
-  addRemote: (repoId: string, name: string, url: string) =>
-    call<void>('add_remote', { repoId, name, url }),
-  setRemoteUrl: (repoId: string, name: string, url: string) =>
-    call<void>('set_remote_url', { repoId, name, url }),
+  addRemote: (repoId: string, name: string, url: string, pushUrl?: string) =>
+    call<void>('add_remote', { repoId, name, url, pushUrl }),
+  setRemoteUrls: (repoId: string, name: string, fetchUrl?: string, pushUrl?: string) =>
+    call<void>('set_remote_urls', { repoId, name, fetchUrl, pushUrl }),
+  suggestHttpsFetchUrl: (sshUrl: string) =>
+    call<string | null>('suggest_https_fetch_url', { sshUrl }),
+  testHttpsFetchUrl: (repoId: string, url: string) =>
+    call<void>('test_https_fetch_url', { repoId, url }),
   removeRemote: (repoId: string, name: string) => call<void>('remove_remote', { repoId, name }),
   listBranches: (repoId: string) => call<BranchInfo[]>('list_branches', { repoId }),
   checkoutBranch: (repoId: string, name: string, trackRemote?: string) =>

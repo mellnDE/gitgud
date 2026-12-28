@@ -490,6 +490,7 @@ let mockRemotes: RemoteInfo[] = [
     name: 'origin',
     fetchUrl: 'git@github.com:mellnDE/gitgud.git',
     pushUrl: 'git@github.com:mellnDE/gitgud.git',
+    explicitPushUrls: [],
     webUrl: 'https://github.com/mellnDE/gitgud',
   },
 ];
@@ -892,18 +893,27 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       mockRemotes.push({
         name: String(args.name),
         fetchUrl: String(args.url),
-        pushUrl: String(args.url),
+        pushUrl: String(args.pushUrl || args.url),
+        explicitPushUrls: args.pushUrl ? [String(args.pushUrl)] : [],
         webUrl: String(args.url).replace(/\.git$/, ''),
       });
       return undefined as T;
-    case 'set_remote_url': {
-      const r = mockRemotes.find((x) => x.name === args.name);
-      if (r) {
-        r.fetchUrl = String(args.url);
-        r.pushUrl = String(args.url);
+    case 'set_remote_urls': {
+      const remote = mockRemotes.find((r) => r.name === args.name);
+      if (remote) {
+        if (typeof args.fetchUrl === 'string') remote.fetchUrl = args.fetchUrl;
+        if (typeof args.pushUrl === 'string') remote.explicitPushUrls = args.pushUrl ? [args.pushUrl] : [];
+        remote.pushUrl = remote.explicitPushUrls[0] ?? remote.fetchUrl;
+        if (remote.fetchUrl.startsWith('https://')) remote.webUrl = remote.fetchUrl.replace(/\.git$/, '');
       }
       return undefined as T;
     }
+    case 'suggest_https_fetch_url': {
+      const match = /^(?:ssh:\/\/)?(?:[^@/]+@)?([^:/]+)(?::[0-9]+)?[:/](.+)$/.exec(String(args.sshUrl));
+      return (match ? `https://${match[1]}/${match[2]}` : null) as T;
+    }
+    case 'test_https_fetch_url':
+      return undefined as T;
     case 'remove_remote':
       mockRemotes = mockRemotes.filter((x) => x.name !== args.name);
       return undefined as T;
