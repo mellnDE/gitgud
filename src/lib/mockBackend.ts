@@ -74,7 +74,7 @@ let mockConfig: AppConfig = {
     autoFetchEnabled: true,
     autoFetchIntervalMinutes: 5,
     autoFetchSsh: false,
-    preferredEditor: 'code',
+    preferredEditor: '',
     gitBinaryPath: 'git',
     checkUpdates: true,
     allowCanaryUpdates: false,
@@ -935,12 +935,19 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       emitLog(String(args.repoId), `git checkout -b ${args.name}`);
       return undefined as T;
     case 'delete_branch':
-      mockBranches = mockBranches.filter((b) => b.name !== args.name);
-      emitLog(String(args.repoId), `git branch -d ${args.name}`);
+      mockBranches = mockBranches.filter((b) => b.name !== args.name || b.isRemote !== Boolean(args.isRemote));
+      emitLog(String(args.repoId), args.isRemote
+        ? `git push --delete ${args.remoteName} ${args.name}`
+        : `git branch -d ${args.name}`);
       return undefined as T;
     case 'rename_branch': {
-      const b = mockBranches.find((x) => x.name === args.oldName);
-      if (b) b.name = String(args.newName);
+      const b = mockBranches.find((x) => !x.isRemote && x.name === args.oldName);
+      if (b) {
+        b.name = String(args.newName);
+        if (b.isCurrent && mockWorkingTrees[String(args.repoId)]) {
+          mockWorkingTrees[String(args.repoId)].branch = b.name;
+        }
+      }
       return undefined as T;
     }
     case 'merge_branch':
@@ -1197,7 +1204,10 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       ].join('\n') as T;
     case 'detect_git_version':
       return 'git version 2.56.1 (preview)' as T;
+    case 'open_repo_folder':
     case 'open_in_editor':
+      emitLog(String(args.repoId), `open (${cmd}): ${args.filePath ?? 'repository folder'}`);
+      return undefined as T;
     case 'open_in_terminal':
       emitLog(null, `open (${cmd}): ${args.path}`);
       return undefined as T;

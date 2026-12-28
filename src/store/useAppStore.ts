@@ -126,7 +126,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoFetchEnabled: true,
   autoFetchIntervalMinutes: 5,
   autoFetchSsh: false,
-  preferredEditor: 'code',
+  preferredEditor: '',
   gitBinaryPath: 'git',
   checkUpdates: true,
   allowCanaryUpdates: false,

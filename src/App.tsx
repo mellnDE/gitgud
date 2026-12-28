@@ -88,7 +88,7 @@ export function App() {
       case 'activity':
         return <ActivityView />;
       case 'branches':
-        return <BranchesView />;
+        return <BranchesView key={activeRepoId} />;
       case 'stashes':
         return <StashesView />;
       case 'files':

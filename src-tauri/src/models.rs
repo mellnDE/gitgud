@@ -409,7 +409,7 @@ impl Default for AppSettings {
             auto_fetch_enabled: true,
             auto_fetch_interval_minutes: 5,
             auto_fetch_ssh: false,
-            preferred_editor: "code".to_string(),
+            preferred_editor: String::new(),
             git_binary_path: "git".to_string(),
             check_updates: true,
             allow_canary_updates: false,

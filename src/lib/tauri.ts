@@ -1,7 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
-import { openPath, openUrl } from '@tauri-apps/plugin-opener';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { getInitialMockLogs, mockInvoke, setMockLogListener } from './mockBackend';
 import type {
   ActivityData,
@@ -64,14 +64,6 @@ export async function openExternalUrl(url: string): Promise<void> {
     await openUrl(url);
   } else {
     window.open(url, '_blank', 'noopener,noreferrer');
-  }
-}
-
-export async function openFolderInOs(path: string): Promise<void> {
-  if (isTauri()) {
-    await openPath(path);
-  } else {
-    await call('open_in_editor', { path });
   }
 }
 
@@ -176,7 +168,8 @@ export const api = {
   ) => call<void>('delete_branch', { repoId, name, force, isRemote, remoteName }),
   renameBranch: (repoId: string, oldName: string, newName: string) =>
     call<void>('rename_branch', { repoId, oldName, newName }),
-  mergeBranch: (repoId: string, source: string) => call<string>('merge_branch', { repoId, source }),
+  mergeBranch: (repoId: string, source: string, expectedTarget: string) =>
+    call<string>('merge_branch', { repoId, source, expectedTarget }),
   rebaseBranch: (repoId: string, onto: string) => call<string>('rebase_branch', { repoId, onto }),
   listTags: (repoId: string) => call<TagInfo[]>('list_tags', { repoId }),
   createTag: (repoId: string, name: string, target?: string, message?: string) =>
@@ -229,7 +222,8 @@ export const api = {
     call<SshEnvironmentInfo>('detect_ssh_agents', { probeKeys }),
   getDiagnostics: () => call<string>('get_diagnostics'),
   detectGitVersion: () => call<string>('detect_git_version'),
-  openInEditor: (path: string) => call<void>('open_in_editor', { path }),
+  openRepoFolder: (repoId: string) => call<void>('open_repo_folder', { repoId }),
+  openInEditor: (repoId: string, filePath?: string) => call<void>('open_in_editor', { repoId, filePath }),
   openInTerminal: (path: string) => call<void>('open_in_terminal', { path }),
   browseRepoFiles: (repoId: string, source: 'local' | 'remote', subpath = '') =>
     call<RepoBrowseOverview>('browse_repo_files', { repoId, source, subpath }),

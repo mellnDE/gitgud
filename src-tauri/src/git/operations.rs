@@ -1023,7 +1023,7 @@ pub async fn list_branches(
     runner: &GitRunner,
     repo: &TrackedRepo,
 ) -> Result<Vec<BranchInfo>, AppError> {
-    let fmt = "%(HEAD)%1f%(refname:short)%1f%(refname)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname:short)%1f%(contents:subject)%1f%(committerdate:unix)";
+    let fmt = "%(HEAD)%1f%(refname:lstrip=2)%1f%(refname)%1f%(upstream:short)%1f%(upstream:track)%1f%(objectname:short)%1f%(contents:subject)%1f%(committerdate:unix)%1f%(symref)";
     let out = runner
         .run(
             Path::new(&repo.path),
@@ -1044,14 +1044,14 @@ pub async fn list_branches(
             continue;
         }
         let parts: Vec<&str> = line.split('\x1f').collect();
-        if parts.len() < 8 {
+        if parts.len() < 9 {
             continue;
         }
         let is_current = parts[0].trim() == "*";
         let short_name = parts[1].to_string();
         let full_ref = parts[2];
         let is_remote = full_ref.starts_with("refs/remotes/");
-        if is_remote && short_name.ends_with("/HEAD") {
+        if is_remote && !parts[8].is_empty() {
             continue;
         }
         let remote_name = if is_remote {
@@ -1165,20 +1165,92 @@ pub async fn delete_branch(
     let root = Path::new(&repo.path);
     let meta = Some((repo.id.as_str(), repo.name.as_str()));
     if is_remote {
-        let remote = remote_name.unwrap_or("origin");
-        let branch_short = name.strip_prefix(&format!("{remote}/")).unwrap_or(name);
+        let remote = remote_name.ok_or_else(|| {
+            AppError::InvalidInput("Select a remote before deleting a remote branch.".into())
+        })?;
+        let branch = name.strip_prefix(&format!("{remote}/")).ok_or_else(|| {
+            AppError::InvalidInput("The branch does not belong to the selected remote.".into())
+        })?;
+        let branch_ref = format!("refs/heads/{branch}");
+        runner
+            .run(root, meta, &["check-ref-format", &branch_ref], None)
+            .await?;
+
+        let tracking_ref = format!("refs/remotes/{name}");
+        let refspecs = runner
+            .run_allow_codes(
+                root,
+                meta,
+                &["config", "--get-all", &format!("remote.{remote}.fetch")],
+                None,
+                &[0, 1],
+            )
+            .await?;
+        let sources: std::collections::HashSet<_> = refspecs
+            .stdout
+            .lines()
+            .filter_map(|refspec| {
+                let (source, destination) = refspec.trim_start_matches('+').split_once(':')?;
+                if destination == tracking_ref {
+                    return Some(source.to_owned());
+                }
+                let (before, after) = destination.split_once('*')?;
+                let matched = tracking_ref.strip_prefix(before)?.strip_suffix(after)?;
+                Some(source.replace('*', matched))
+            })
+            .collect();
+        if sources.len() != 1 || !sources.contains(&branch_ref) {
+            return Err(AppError::InvalidInput(format!(
+                "The fetch configuration does not map '{name}' uniquely to '{branch_ref}'."
+            )));
+        }
+
+        // A remote can have separate fetch and push URLs, or more than one push URL.
+        // Inspect the HEAD of every repository the push will affect.
+        let push_urls = runner
+            .run_silent(
+                root,
+                &["remote", "get-url", "--push", "--all", "--", remote],
+                None,
+                &[0],
+            )
+            .await?;
+        let urls = push_urls.stdout.trim_end();
+        if urls.is_empty() {
+            return Err(AppError::InvalidInput(format!(
+                "Remote '{remote}' has no push URL."
+            )));
+        }
+        for url in urls.lines() {
+            let head = runner
+                .run_silent(root, &["ls-remote", "--symref", "--", url, "HEAD"], None, &[0])
+                .await
+                .map_err(|error| match error {
+                    AppError::Git(message) if message.starts_with("Cancelled:") => {
+                        AppError::Git(format!("Cancelled: default branch check on remote '{remote}'"))
+                    }
+                    _ => AppError::Git(format!(
+                        "Could not check the default branch on remote '{remote}'. Check the remote connection and permissions."
+                    )),
+                })?;
+            if parse_ls_remote_default_branch(&head.stdout).as_deref() == Some(branch) {
+                return Err(AppError::InvalidInput(format!(
+                    "Cannot delete '{name}' because it is the default branch on a push destination."
+                )));
+            }
+        }
         runner
             .run(
                 root,
                 meta,
-                &["push", remote, "--delete", branch_short],
+                &["push", "--delete", "--", remote, &branch_ref],
                 None,
             )
             .await?;
     } else {
         let flag = if force { "-D" } else { "-d" };
         runner
-            .run(root, meta, &["branch", flag, name], None)
+            .run(root, meta, &["branch", flag, "--", name], None)
             .await?;
     }
     Ok(())
@@ -1191,16 +1263,34 @@ pub async fn rename_branch(
     new_name: &str,
 ) -> Result<(), AppError> {
     let new_name = new_name.trim();
-    if new_name.is_empty() {
+    if new_name.is_empty() || new_name.starts_with('-') {
         return Err(AppError::InvalidInput(
-            "New branch name cannot be empty".to_string(),
+            "Enter a branch name that does not start with a dash.".to_string(),
+        ));
+    }
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    if runner
+        .run_allow_codes(
+            root,
+            meta,
+            &["check-ref-format", &format!("refs/heads/{new_name}")],
+            None,
+            &[0, 1],
+        )
+        .await?
+        .exit_code
+        != 0
+    {
+        return Err(AppError::InvalidInput(
+            "Git does not allow that branch name.".into(),
         ));
     }
     runner
         .run(
-            Path::new(&repo.path),
-            Some((&repo.id, &repo.name)),
-            &["branch", "-m", old_name, new_name],
+            root,
+            meta,
+            &["branch", "-m", "--", old_name, new_name],
             None,
         )
         .await?;
@@ -1211,12 +1301,28 @@ pub async fn merge_branch(
     runner: &GitRunner,
     repo: &TrackedRepo,
     source: &str,
+    expected_target: &str,
 ) -> Result<String, AppError> {
+    let root = Path::new(&repo.path);
+    let head = runner
+        .run_allow_codes(
+            root,
+            None,
+            &["symbolic-ref", "--quiet", "HEAD"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+    if head.stdout.trim() != format!("refs/heads/{expected_target}") {
+        return Err(AppError::InvalidInput(
+            "The checked-out branch changed. Refresh the branch list and try again.".into(),
+        ));
+    }
     let out = runner
         .run(
             Path::new(&repo.path),
             Some((&repo.id, &repo.name)),
-            &["merge", source],
+            &["merge", "--no-edit", "--", source],
             None,
         )
         .await?;
@@ -2184,11 +2290,7 @@ pub async fn detect_git_version(runner: &GitRunner) -> Result<String, AppError> 
 }
 
 pub fn open_in_editor(path: &str, preferred_editor: &str) -> Result<(), AppError> {
-    let editor = if preferred_editor.trim().is_empty() {
-        "code"
-    } else {
-        preferred_editor.trim()
-    };
+    let editor = preferred_editor.trim();
     let mut cmd = StdCommand::new(editor);
     cmd.arg(path);
     #[cfg(target_os = "windows")]
@@ -2197,7 +2299,15 @@ pub fn open_in_editor(path: &str, preferred_editor: &str) -> Result<(), AppError
         cmd.creation_flags(0x0800_0000);
     }
     cmd.spawn()
-        .map_err(|e| AppError::InvalidInput(format!("Failed to launch editor '{editor}': {e}")))?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                AppError::InvalidInput(format!(
+                    "Editor '{editor}' was not found. In Settings → External Editor Executable, enter the full path to its executable or clear the setting to use the system default."
+                ))
+            } else {
+                AppError::InvalidInput(format!("Could not open '{editor}': {error}"))
+            }
+        })?;
     Ok(())
 }
 

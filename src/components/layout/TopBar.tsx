@@ -13,7 +13,7 @@ import {
   TerminalSquare,
   X,
 } from 'lucide-react';
-import { api, openFolderInOs } from '../../lib/tauri';
+import { api } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { BranchInfo } from '../../types/git';
 import { CustomizeViewPopover } from './CustomizeViewPopover';
@@ -188,18 +188,20 @@ export function TopBar() {
               type="button"
               className="icon-btn"
               title="Open folder in file manager"
-              onClick={() => openFolderInOs(activeRepo.path).catch((e) => pushToast('error', String(e)))}
+              onClick={() => api.openRepoFolder(activeRepo.id).catch((e) => pushToast('error', String(e)))}
             >
               <FolderOpen size={15} />
             </button>
-            <button
-              type="button"
-              className="icon-btn"
-              title={`Open in ${settings.preferredEditor || 'editor'}`}
-              onClick={() => api.openInEditor(activeRepo.path).catch((e) => pushToast('error', String(e)))}
-            >
-              <Code2 size={15} />
-            </button>
+            {settings.preferredEditor.trim() && (
+              <button
+                type="button"
+                className="icon-btn"
+                title={`Open in ${settings.preferredEditor}`}
+                onClick={() => api.openInEditor(activeRepo.id).catch((e) => pushToast('error', String(e)))}
+              >
+                <Code2 size={15} />
+              </button>
+            )}
             <button
               type="button"
               className="icon-btn"
