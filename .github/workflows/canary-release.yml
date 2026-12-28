@@ -200,27 +200,38 @@ jobs:
           retryAttempts: 2
           args: --target aarch64-apple-darwin
 
-      - name: Verify the packaged Apple Silicon binary
-        if: matrix.second_target == 'aarch64-apple-darwin'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          CANARY_TAG: ${{ needs.prepare-canary.outputs.tag }}
-          CANARY_VERSION: ${{ needs.prepare-canary.outputs.version }}
-        run: |
-          set -euo pipefail
-          check_dir="$(mktemp -d)"
-          archive="GitGud_${CANARY_VERSION}_aarch64.app.tar.gz"
-          gh release download "$CANARY_TAG" --pattern "$archive" --dir "$check_dir"
-          tar -xzf "$check_dir/$archive" -C "$check_dir" GitGud.app/Contents/MacOS/gitgud
-          lipo -verify_arch arm64 "$check_dir/GitGud.app/Contents/MacOS/gitgud"
-
   publish-canary:
-    name: Publish Canary Release & Rolling Channel Manifest
-    if: always() && inputs.prepare_only != true && needs.prepare-canary.result == 'success' && (needs.build.result == 'success' || (inputs.publish_draft != '' && needs.build.result == 'skipped'))
+    name: Verify Canary Release and Update Channel
+    if: always() && needs.prepare-canary.result == 'success' && (needs.build.result == 'success' || (inputs.publish_draft != '' && needs.build.result == 'skipped'))
     needs: [prepare-canary, build]
     runs-on: ubuntu-latest
     steps:
+      - name: Verify signed assets and the packaged Apple Silicon binary
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.prepare-canary.outputs.release_id }}
+          VERSION: ${{ needs.prepare-canary.outputs.version }}
+        run: |
+          set -euo pipefail
+          check_dir="$(mktemp -d)"
+          gh api "repos/${GITHUB_REPOSITORY}/releases/${RELEASE_ID}" > "$check_dir/release.json"
+          prefix="GitGud_${VERSION}"
+          for asset in "${prefix}_aarch64.app.tar.gz" "${prefix}_x64.app.tar.gz" "${prefix}_x64-setup.exe" "${prefix}_amd64.AppImage"; do
+            jq -e --arg asset "$asset" '
+              [.assets[].name] as $names |
+              ($names | index($asset) != null) and ($names | index($asset + ".sig") != null)
+            ' "$check_dir/release.json" > /dev/null
+          done
+          asset_id="$(jq -er --arg asset "${prefix}_aarch64.app.tar.gz" '
+            .assets[] | select(.name == $asset) | .id
+          ' "$check_dir/release.json")"
+          gh api -H 'Accept: application/octet-stream' \
+            "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" > "$check_dir/arm64.tar.gz"
+          tar -xOzf "$check_dir/arm64.tar.gz" GitGud.app/Contents/MacOS/gitgud > "$check_dir/gitgud"
+          file "$check_dir/gitgud" | grep 'Mach-O 64-bit arm64'
+
       - name: Build latest.json, publish prerelease, and update rolling canary tag
+        if: inputs.prepare_only != true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.prepare-canary.outputs.release_id }}
