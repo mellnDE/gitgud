@@ -123,18 +123,19 @@ pub fn run() {
                         ssh_accept_new,
                         ssh_agent_sock,
                     )
-                    .with_network_timeout(Duration::from_secs(30));
+                    .with_network_timeout(Duration::from_secs(30))
+                    .with_non_interactive_credentials();
                     let mut fetched_any = false;
                     for repo in repos {
                         if !std::path::Path::new(&repo.path).exists() {
                             continue;
                         }
-                        if !auto_fetch_ssh && operations::repo_has_ssh_remote(&runner, &repo).await
+                        if let Ok(true) =
+                            operations::fetch_repo_in_background(&runner, &repo, auto_fetch_ssh)
+                                .await
                         {
-                            continue;
+                            fetched_any = true;
                         }
-                        let _ = operations::fetch_repo(&runner, &repo).await;
-                        fetched_any = true;
                     }
                     if fetched_any {
                         let _ = handle_for_fetch.emit("auto-fetch-completed", ());
@@ -179,7 +180,9 @@ pub fn run() {
             commands::push_repo,
             commands::list_remotes,
             commands::add_remote,
-            commands::set_remote_url,
+            commands::set_remote_urls,
+            commands::suggest_https_fetch_url,
+            commands::test_https_fetch_url,
             commands::remove_remote,
             commands::list_branches,
             commands::checkout_branch,

@@ -186,6 +186,7 @@ pub struct RemoteInfo {
     pub name: String,
     pub fetch_url: String,
     pub push_url: String,
+    pub explicit_push_urls: Vec<String>,
     pub web_url: Option<String>,
 }
 

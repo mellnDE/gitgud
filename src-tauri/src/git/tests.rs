@@ -10,7 +10,7 @@ use crate::git::parsers::{
     build_single_hunk_patch, compute_activity, detect_language, parse_blame_porcelain,
     parse_commit_log, parse_credential_fill_username, parse_ls_remote_default_branch,
     parse_remote_endpoint, parse_scoped_config, parse_ssh_auth_banner, parse_status_porcelain_v2_z,
-    parse_unified_diff, remote_url_to_web_url,
+    parse_unified_diff, remote_url_to_web_url, suggest_https_fetch_url,
 };
 use crate::git::runner::{parse_shell_args, GitRunner};
 use crate::models::{ActivityCommitBrief, AppSettings, RefBadge, TrackedRepo};
@@ -630,6 +630,165 @@ async fn test_branch_actions_with_distinct_fetch_and_push_targets() {
 }
 
 #[test]
+fn test_suggest_https_fetch_url() {
+    for (source, expected) in [
+        (
+            "git@github.com:mellnDE/gitgud.git",
+            "https://github.com/mellnDE/gitgud.git",
+        ),
+        (
+            "ssh://git@git.example:2222/team/subgroup/app.git",
+            "https://git.example/team/subgroup/app.git",
+        ),
+        ("gitea:team/app.git", "https://gitea/team/app.git"),
+        (
+            "git@[2001:db8::1]:team/app.git",
+            "https://[2001:db8::1]/team/app.git",
+        ),
+    ] {
+        assert_eq!(suggest_https_fetch_url(source).as_deref(), Some(expected));
+    }
+    for source in [
+        "https://git.example/team/app.git",
+        "/tmp/app.git",
+        r"C:\repo.git",
+        "git@server:~/app.git",
+        "git@server:",
+    ] {
+        assert_eq!(suggest_https_fetch_url(source), None);
+    }
+}
+
+#[tokio::test]
+async fn test_background_fetch_skips_only_ssh_fetch_urls() {
+    let tmp = TempDir::new().unwrap();
+    let upstream_path = tmp.path().join("upstream");
+    let work_path = tmp.path().join("work");
+    fs::create_dir(&upstream_path).unwrap();
+    fs::create_dir(&work_path).unwrap();
+    let runner = GitRunner::with_options("git".into(), None, false, String::new());
+    setup_repo_with_identity(&runner, &upstream_path).await;
+    setup_repo_with_identity(&runner, &work_path).await;
+    runner
+        .run(
+            &upstream_path,
+            None,
+            &["commit", "--allow-empty", "-m", "Initial"],
+            None,
+        )
+        .await
+        .unwrap();
+    let repo = TrackedRepo {
+        id: "split-remotes".into(),
+        name: "work".into(),
+        path: work_path.to_string_lossy().into_owned(),
+        pinned: false,
+        color: String::new(),
+        added_at: 0,
+    };
+    let ssh_url = "ssh://git@127.0.0.1:1/team/app.git";
+    let upstream = upstream_path.to_string_lossy();
+    operations::add_remote(&runner, &repo, "origin", ssh_url, None)
+        .await
+        .unwrap();
+    operations::add_remote(&runner, &repo, "ssh-only", ssh_url, None)
+        .await
+        .unwrap();
+    operations::add_remote(&runner, &repo, "excluded", &upstream, None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work_path,
+            None,
+            &["config", "remote.excluded.skipFetchAll", "true"],
+            None,
+        )
+        .await
+        .unwrap();
+    operations::set_remote_urls(&runner, &repo, "origin", Some(&upstream), Some(ssh_url))
+        .await
+        .unwrap();
+    operations::fetch_repo_in_background(&runner, &repo, false)
+        .await
+        .unwrap();
+
+    let ref_name = "refs/remotes/origin/main";
+    runner
+        .run(&work_path, None, &["show-ref", "--verify", ref_name], None)
+        .await
+        .unwrap();
+    assert!(runner
+        .run(
+            &work_path,
+            None,
+            &["show-ref", "--verify", "refs/remotes/excluded/main"],
+            None
+        )
+        .await
+        .is_err());
+    let origin = operations::list_remotes(&runner, &repo)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|remote| remote.name == "origin")
+        .unwrap();
+    assert_eq!(origin.fetch_url, upstream);
+    assert_eq!(origin.push_url, ssh_url);
+    assert_eq!(origin.explicit_push_urls, [ssh_url]);
+
+    operations::checkout_branch(&runner, &repo, "main", Some(ref_name))
+        .await
+        .unwrap();
+    runner
+        .run(
+            &upstream_path,
+            None,
+            &["commit", "--allow-empty", "-m", "Update"],
+            None,
+        )
+        .await
+        .unwrap();
+    operations::fetch_repo_in_background(&runner, &repo, false)
+        .await
+        .unwrap();
+    let summary = operations::get_repo_summary(&runner, &repo).await;
+    assert_eq!(summary.behind, 1);
+    assert_eq!(summary.branch, "main");
+
+    operations::set_remote_urls(&runner, &repo, "origin", None, Some(""))
+        .await
+        .unwrap();
+    let origin = operations::list_remotes(&runner, &repo)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|remote| remote.name == "origin")
+        .unwrap();
+    assert_eq!(origin.push_url, upstream);
+    assert!(origin.explicit_push_urls.is_empty());
+
+    runner
+        .run(
+            &work_path,
+            None,
+            &[
+                "config",
+                &format!("url.{ssh_url}.insteadOf"),
+                "https://example.test/team/app.git",
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    let error =
+        operations::test_https_fetch_url(runner, &repo, "https://example.test/team/app.git")
+            .await
+            .unwrap_err();
+    assert!(error.to_string().contains("rewrites this URL"));
+}
+
+#[test]
 fn test_missing_editor_explains_how_to_configure_it() {
     let tmp = TempDir::new().unwrap();
     let executable = tmp.path().join("missing-gitgud-editor");
@@ -870,9 +1029,7 @@ async fn test_identity_profile_matching_and_ssh_remote_check() {
 
     let tmp = TempDir::new().unwrap();
     let ssh_dir = tmp.path().join("ssh-repo");
-    let https_dir = tmp.path().join("https-repo");
     fs::create_dir_all(&ssh_dir).unwrap();
-    fs::create_dir_all(&https_dir).unwrap();
 
     let runner = GitRunner::with_options("git".to_string(), None, true, String::new());
     runner
@@ -894,25 +1051,6 @@ async fn test_identity_profile_matching_and_ssh_remote_check() {
         .await
         .unwrap();
 
-    runner
-        .run(&https_dir, None, &["init", "-b", "main"], None)
-        .await
-        .unwrap();
-    runner
-        .run(
-            &https_dir,
-            None,
-            &[
-                "remote",
-                "add",
-                "origin",
-                "https://github.com/mellnDE/sample.git",
-            ],
-            None,
-        )
-        .await
-        .unwrap();
-
     let ssh_repo = TrackedRepo {
         id: "r-ssh".into(),
         name: "ssh-repo".into(),
@@ -921,18 +1059,6 @@ async fn test_identity_profile_matching_and_ssh_remote_check() {
         color: "#3b82f6".into(),
         added_at: 0,
     };
-    let https_repo = TrackedRepo {
-        id: "r-https".into(),
-        name: "https-repo".into(),
-        path: https_dir.to_string_lossy().to_string(),
-        pinned: false,
-        color: "#22c55e".into(),
-        added_at: 0,
-    };
-
-    assert!(operations::repo_has_ssh_remote(&runner, &ssh_repo).await);
-    assert!(!operations::repo_has_ssh_remote(&runner, &https_repo).await);
-
     // Auto-apply matching profile when no local user.email override exists
     let applied = operations::apply_matching_host_profile(&runner, &ssh_dir, &profiles).await;
     assert_eq!(applied.as_deref(), Some("GitHub"));

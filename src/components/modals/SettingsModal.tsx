@@ -283,7 +283,7 @@ export function SettingsModal() {
                   <div>
                     <div style={{ fontWeight: 540 }}>Include SSH remotes in background auto-fetch</div>
                     <div className="muted" style={{ fontSize: 11.5 }}>
-                      Keep off when using Bitwarden, 1Password, or hardware SSH agents to avoid unexpected approval popups.
+                      When off, remotes that fetch over SSH are skipped. A remote with HTTPS fetch and SSH push can still update in the background.
                     </div>
                   </div>
                   <button

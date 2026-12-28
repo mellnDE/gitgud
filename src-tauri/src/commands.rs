@@ -558,22 +558,46 @@ pub async fn add_remote(
     repo_id: String,
     name: String,
     url: String,
+    push_url: Option<String>,
 ) -> Result<(), AppError> {
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
-    operations::add_remote(&runner, &repo, &name, &url).await
+    operations::add_remote(&runner, &repo, &name, &url, push_url.as_deref()).await
 }
 
 #[tauri::command]
-pub async fn set_remote_url(
+pub async fn set_remote_urls(
     state: State<'_, AppState>,
     repo_id: String,
     name: String,
-    url: String,
+    fetch_url: Option<String>,
+    push_url: Option<String>,
 ) -> Result<(), AppError> {
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
-    operations::set_remote_url(&runner, &repo, &name, &url).await
+    operations::set_remote_urls(
+        &runner,
+        &repo,
+        &name,
+        fetch_url.as_deref(),
+        push_url.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn suggest_https_fetch_url(ssh_url: String) -> Option<String> {
+    crate::git::parsers::suggest_https_fetch_url(&ssh_url)
+}
+
+#[tauri::command]
+pub async fn test_https_fetch_url(
+    state: State<'_, AppState>,
+    repo_id: String,
+    url: String,
+) -> Result<(), AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    operations::test_https_fetch_url(state.runner().await, &repo, &url).await
 }
 
 #[tauri::command]

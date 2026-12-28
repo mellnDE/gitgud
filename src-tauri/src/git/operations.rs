@@ -837,26 +837,56 @@ pub async fn abort_operation(runner: &GitRunner, repo: &TrackedRepo) -> Result<(
     Ok(())
 }
 
-pub async fn repo_has_ssh_remote(runner: &GitRunner, repo: &TrackedRepo) -> bool {
-    let out = runner
-        .run_silent(Path::new(&repo.path), &["remote", "-v"], None, &[0, 1])
-        .await;
-    let Ok(out) = out else {
-        return false;
-    };
-    if out.exit_code != 0 {
-        return false;
+fn remote_url_rows(output: &str) -> impl Iterator<Item = (&str, &str, bool)> {
+    output.lines().filter_map(|line| {
+        let (name, value) = line.split_once('\t')?;
+        if let Some(url) = value.strip_suffix(" (fetch)") {
+            Some((name, url, true))
+        } else {
+            value.strip_suffix(" (push)").map(|url| (name, url, false))
+        }
+    })
+}
+
+pub async fn fetch_repo_in_background(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    include_ssh: bool,
+) -> Result<bool, AppError> {
+    if include_ssh {
+        fetch_repo(runner, repo).await?;
+        return Ok(true);
     }
-    for line in out.stdout.lines() {
-        let mut parts = line.split_whitespace();
-        let _name = parts.next();
-        if let Some(url) = parts.next() {
+
+    let root = Path::new(&repo.path);
+    let output = runner
+        .run_silent(root, &["remote", "-v"], None, &[0])
+        .await?;
+    let mut skipped = Vec::new();
+    let mut has_eligible_fetch = false;
+    for (name, url, is_fetch) in remote_url_rows(&output.stdout) {
+        if is_fetch {
             if parse_remote_endpoint(url).transport == "ssh" {
-                return true;
+                skipped.push(format!("remote.{name}.skipDefaultUpdate=true"));
+            } else {
+                has_eligible_fetch = true;
             }
         }
     }
-    false
+    if !has_eligible_fetch {
+        return Ok(false);
+    }
+
+    // Let Git keep applying its own fetch-all exclusions and tag/refspec settings.
+    let mut args = Vec::new();
+    for config in &skipped {
+        args.extend(["-c", config.as_str()]);
+    }
+    args.extend(["fetch", "--all", "--prune", "--tags"]);
+    runner
+        .run(root, Some((&repo.id, &repo.name)), &args, None)
+        .await?;
+    Ok(true)
 }
 
 pub async fn fetch_repo(runner: &GitRunner, repo: &TrackedRepo) -> Result<(), AppError> {
@@ -926,29 +956,45 @@ pub async fn list_remotes(
     runner: &GitRunner,
     repo: &TrackedRepo,
 ) -> Result<Vec<RemoteInfo>, AppError> {
+    let root = Path::new(&repo.path);
     let out = runner
-        .run(Path::new(&repo.path), None, &["remote", "-v"], None)
+        .run_silent(root, &["remote", "-v"], None, &[0])
         .await?;
     let mut map: HashMap<String, RemoteInfo> = HashMap::new();
-    for line in out.stdout.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 3 {
-            continue;
-        }
-        let name = parts[0].to_string();
-        let url = parts[1].to_string();
-        let kind = parts[2];
-        let entry = map.entry(name.clone()).or_insert_with(|| RemoteInfo {
-            name,
+    for (name, url, is_fetch) in remote_url_rows(&out.stdout) {
+        let entry = map.entry(name.to_string()).or_insert_with(|| RemoteInfo {
+            name: name.to_string(),
             fetch_url: String::new(),
             push_url: String::new(),
+            explicit_push_urls: Vec::new(),
             web_url: None,
         });
-        if kind.contains("fetch") {
-            entry.fetch_url = url.clone();
-            entry.web_url = remote_url_to_web_url(&url);
-        } else if kind.contains("push") {
-            entry.push_url = url;
+        if is_fetch && entry.fetch_url.is_empty() {
+            entry.fetch_url = url.to_string();
+            entry.web_url = remote_url_to_web_url(url);
+        } else if !is_fetch && entry.push_url.is_empty() {
+            entry.push_url = url.to_string();
+        }
+    }
+    let push_config = runner
+        .run_silent(
+            root,
+            &["config", "--null", "--get-regexp", r"^remote\..*\.pushurl$"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+    for (key, value) in push_config
+        .stdout
+        .split('\0')
+        .filter_map(|entry| entry.split_once('\n'))
+    {
+        if let Some(remote) = key
+            .strip_prefix("remote.")
+            .and_then(|name| name.strip_suffix(".pushurl"))
+            .and_then(|name| map.get_mut(name))
+        {
+            remote.explicit_push_urls.push(value.to_string());
         }
     }
     let mut remotes: Vec<RemoteInfo> = map.into_values().collect();
@@ -956,50 +1002,181 @@ pub async fn list_remotes(
     Ok(remotes)
 }
 
+fn validate_remote_url(url: &str) -> Result<(), AppError> {
+    if url.trim().is_empty() || url.chars().any(|c| c.is_control()) {
+        return Err(AppError::InvalidInput(
+            "Enter a non-empty remote URL on one line.".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn configured_push_urls(
+    runner: &GitRunner,
+    root: &Path,
+    key: &str,
+    local_only: bool,
+) -> Result<Vec<String>, AppError> {
+    let mut args = vec!["config"];
+    if local_only {
+        args.extend(["--local", "--no-includes"]);
+    }
+    args.extend(["--null", "--get-all", key]);
+    let result = runner.run_silent(root, &args, None, &[0, 1]).await?;
+    Ok(result
+        .stdout
+        .split_terminator('\0')
+        .map(str::to_owned)
+        .collect())
+}
+
+async fn write_push_url(
+    runner: &GitRunner,
+    root: &Path,
+    key: &str,
+    value: &str,
+) -> Result<(), AppError> {
+    if value.is_empty() {
+        runner
+            .run_silent(root, &["config", "--local", "--unset-all", key], None, &[0])
+            .await?;
+    } else {
+        runner
+            .run_silent(
+                root,
+                &["config", "--local", "--replace-all", key, value],
+                None,
+                &[0],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 pub async fn add_remote(
     runner: &GitRunner,
     repo: &TrackedRepo,
     name: &str,
     url: &str,
+    push_url: Option<&str>,
 ) -> Result<(), AppError> {
     let name = name.trim();
     let url = url.trim();
-    if name.is_empty() || url.is_empty() {
-        return Err(AppError::InvalidInput(
-            "Remote name and URL are required".to_string(),
-        ));
+    let push_url = push_url.map(str::trim).filter(|url| !url.is_empty());
+    validate_remote_url(url)?;
+    if let Some(push_url) = push_url {
+        validate_remote_url(push_url)?;
     }
+
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
     runner
-        .run(
-            Path::new(&repo.path),
-            Some((&repo.id, &repo.name)),
-            &["remote", "add", name, url],
-            None,
-        )
+        .run(root, meta, &["remote", "add", "--", name, url], None)
         .await?;
+    if let Some(push_url) = push_url {
+        if let Err(error) =
+            write_push_url(runner, root, &format!("remote.{name}.pushurl"), push_url).await
+        {
+            if runner
+                .run(root, meta, &["remote", "remove", "--", name], None)
+                .await
+                .is_err()
+            {
+                return Err(AppError::Git("Could not save the Push URL or remove the partially added remote. Review the remote settings and try again.".into()));
+            }
+            return Err(error);
+        }
+    }
     Ok(())
 }
 
-pub async fn set_remote_url(
+pub async fn set_remote_urls(
     runner: &GitRunner,
     repo: &TrackedRepo,
     name: &str,
+    fetch_url: Option<&str>,
+    push_url: Option<&str>,
+) -> Result<(), AppError> {
+    let fetch_url = fetch_url.map(str::trim);
+    if let Some(url) = fetch_url {
+        validate_remote_url(url)?;
+    }
+    let push_url = push_url.map(str::trim);
+    if let Some(url) = push_url.filter(|url| !url.is_empty()) {
+        validate_remote_url(url)?;
+    }
+
+    let root = Path::new(&repo.path);
+    let meta = Some((repo.id.as_str(), repo.name.as_str()));
+    runner
+        .run_silent(root, &["remote", "get-url", "--", name], None, &[0])
+        .await?;
+    let key = format!("remote.{name}.pushurl");
+    let mut previous_push = None;
+    if let Some(url) = push_url {
+        let existing = configured_push_urls(runner, root, &key, false).await?;
+        if existing.len() > 1 || existing != configured_push_urls(runner, root, &key, true).await? {
+            return Err(AppError::InvalidInput(
+                "This remote has multiple Push URLs or gets them from another Git config. Edit those URLs in Git.".into(),
+            ));
+        }
+        let old_url = existing.first().map_or("", String::as_str);
+        if url != old_url {
+            write_push_url(runner, root, &key, url).await?;
+            previous_push = Some(old_url.to_string());
+        }
+    }
+    if let Some(url) = fetch_url {
+        if let Err(error) = runner
+            .run(root, meta, &["remote", "set-url", "--", name, url], None)
+            .await
+        {
+            if let Some(previous) = previous_push {
+                if write_push_url(runner, root, &key, &previous).await.is_err() {
+                    return Err(AppError::Git("Could not save the Fetch URL or restore the previous Push URL. Review the remote settings and try again.".into()));
+                }
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+fn is_https_probe_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
+}
+
+pub async fn test_https_fetch_url(
+    runner: GitRunner,
+    repo: &TrackedRepo,
     url: &str,
 ) -> Result<(), AppError> {
     let url = url.trim();
-    if url.is_empty() {
+    if !is_https_probe_url(url) {
         return Err(AppError::InvalidInput(
-            "Remote URL cannot be empty".to_string(),
+            "Enter an HTTPS clone URL without embedded credentials or query parameters.".into(),
         ));
     }
-    runner
-        .run(
-            Path::new(&repo.path),
-            Some((&repo.id, &repo.name)),
-            &["remote", "set-url", name, url],
-            None,
-        )
-        .await?;
+    let root = Path::new(&repo.path);
+    let runner = runner
+        .with_non_interactive_credentials()
+        .with_network_timeout(Duration::from_secs(20));
+    let resolved = runner
+        .run_silent(root, &["ls-remote", "--get-url", "--", url], None, &[0])
+        .await
+        .map_err(|_| AppError::Git("Could not resolve the Fetch URL.".into()))?;
+    if !is_https_probe_url(resolved.stdout.trim()) {
+        return Err(AppError::InvalidInput("Git rewrites this URL to a non-HTTPS URL or adds embedded credentials. Review your Git URL rewrite settings.".into()));
+    }
+    runner.run_silent(root, &["ls-remote", "--", url, "HEAD"], None, &[0]).await
+        .map_err(|_| AppError::Git("HTTPS read failed. Check the clone URL, network and Git credential helper. Private repositories need HTTPS read access.".into()))?;
     Ok(())
 }
 
