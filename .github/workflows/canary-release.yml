@@ -5,6 +5,12 @@ on:
     branches:
       - canary
   workflow_dispatch:
+    inputs:
+      publish_draft:
+        description: "Existing signed canary draft to publish without rebuilding"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -24,7 +30,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Compute canary version and create draft prerelease
+      - name: Select or create a canary draft
         id: prep
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -71,6 +77,7 @@ jobs:
 
   build:
     name: Build Canary (${{ matrix.label }})
+    if: inputs.publish_draft == ''
     needs: prepare-canary
     runs-on: ${{ matrix.platform }}
     strategy:
@@ -190,6 +197,7 @@ jobs:
 
   publish-canary:
     name: Publish Canary Release & Rolling Channel Manifest
+    if: always() && needs.prepare-canary.result == 'success' && (needs.build.result == 'success' || (inputs.publish_draft != '' && needs.build.result == 'skipped'))
     needs: [prepare-canary, build]
     runs-on: ubuntu-latest
     steps:
