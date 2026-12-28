@@ -218,6 +218,7 @@ pub fn run() {
             commands::detect_ssh_agents,
             commands::get_diagnostics,
             commands::detect_git_version,
+            commands::open_repo_folder,
             commands::open_in_editor,
             commands::open_in_terminal,
             commands::browse_repo_files,

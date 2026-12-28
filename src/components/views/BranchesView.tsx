@@ -1,18 +1,20 @@
 import { useEffect, useState } from 'react';
-import { ExternalLink, GitBranch, GitMerge, Globe, KeyRound, Plus, Tag, Trash2, Upload } from 'lucide-react';
+import { ExternalLink, GitBranch, GitMerge, Globe, KeyRound, Pencil, Plus, Tag, Trash2, Upload } from 'lucide-react';
 import { formatRelativeTime } from '../../lib/format';
 import { api, openExternalUrl } from '../../lib/tauri';
 import { useAppStore } from '../../store/useAppStore';
 import type { BranchInfo, RemoteInfo, TagInfo } from '../../types/git';
 
 export function BranchesView() {
-  const { activeRepoId, refreshNonce, runRepoAction, askConfirm, pushToast } = useAppStore();
+  const { activeRepoId, refreshNonce, runRepoAction, askConfirm, pushToast, busyAction, refreshWorkingTree, setActiveTab } = useAppStore();
 
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [remotes, setRemotes] = useState<RemoteInfo[]>([]);
   const [tags, setTags] = useState<TagInfo[]>([]);
 
   const [newBranch, setNewBranch] = useState('');
+  const [renaming, setRenaming] = useState<BranchInfo | null>(null);
+  const [branchName, setBranchName] = useState('');
   const [newRemoteName, setNewRemoteName] = useState('');
   const [newRemoteUrl, setNewRemoteUrl] = useState('');
   const [newTagName, setNewTagName] = useState('');
@@ -20,13 +22,64 @@ export function BranchesView() {
 
   useEffect(() => {
     if (!activeRepoId) return;
-    api.listBranches(activeRepoId).then(setBranches).catch(() => {});
-    api.listRemotes(activeRepoId).then(setRemotes).catch(() => {});
-    api.listTags(activeRepoId).then(setTags).catch(() => {});
+    let cancelled = false;
+    api.listBranches(activeRepoId).then((value) => { if (!cancelled) setBranches(value); }).catch(() => {});
+    api.listRemotes(activeRepoId).then((value) => { if (!cancelled) setRemotes(value); }).catch(() => {});
+    api.listTags(activeRepoId).then((value) => { if (!cancelled) setTags(value); }).catch(() => {});
+    return () => { cancelled = true; };
   }, [activeRepoId, refreshNonce]);
 
   const localBranches = branches.filter((b) => !b.isRemote);
   const remoteBranches = branches.filter((b) => b.isRemote);
+  const currentBranch = localBranches.find((b) => b.isCurrent)?.name;
+
+  function confirmMerge(branch: BranchInfo) {
+    if (!activeRepoId || !currentBranch) return;
+    const source = `refs/${branch.isRemote ? 'remotes' : 'heads'}/${branch.name}`;
+    askConfirm({
+      title: `Merge ${branch.name} → ${currentBranch}?`,
+      description: branch.isRemote
+        ? 'This uses the last fetched commit and updates your checked-out local branch. Push separately to update the remote.'
+        : 'This updates your checked-out local branch. Push separately to update the remote.',
+      confirmLabel: 'Merge locally',
+      onConfirm: async () => {
+        if (useAppStore.getState().activeRepoId !== activeRepoId) return;
+        const ok = await runRepoAction(
+          'merge',
+          (id) => api.mergeBranch(id, source, currentBranch),
+          `Merged ${branch.name} into ${currentBranch}`,
+        );
+        if (!ok) {
+          await refreshWorkingTree(activeRepoId);
+          const { activeRepoId: selectedId, workingTree } = useAppStore.getState();
+          if (selectedId === activeRepoId && workingTree?.mergeState === 'merge') {
+            setActiveTab('changes');
+          }
+        }
+      },
+    });
+  }
+
+  function confirmDelete(branch: BranchInfo) {
+    const remote = branch.remoteName;
+    if (branch.isRemote && !remote) return;
+    askConfirm({
+      title: `Delete ${branch.isRemote ? 'remote' : 'local'} branch "${branch.name}"?`,
+      description: branch.isRemote
+        ? `This deletes the branch from remote "${remote}". Local branches are kept.`
+        : 'Git checks that the branch has been merged into its upstream, or into HEAD if it has no upstream.',
+      confirmLabel: 'Delete',
+      danger: true,
+      onConfirm: () => {
+        if (useAppStore.getState().activeRepoId !== activeRepoId) return;
+        return runRepoAction(
+          'del-branch',
+          (id) => api.deleteBranch(id, branch.name, false, branch.isRemote, remote ?? undefined),
+          `Deleted ${branch.name}`,
+        );
+      },
+    });
+  }
 
   return (
     <div className="view-scroll">
@@ -73,6 +126,38 @@ export function BranchesView() {
             </div>
           </div>
 
+          {renaming && (
+            <form
+              className="col"
+              style={{ gap: 8 }}
+              onSubmit={async (event) => {
+                event.preventDefault();
+                const name = branchName.trim();
+                if (busyAction || !name || name === renaming.name) return;
+                const ok = await runRepoAction(
+                  'rename-branch',
+                  (id) => api.renameBranch(id, renaming.name, name),
+                  `Renamed ${renaming.name} to ${name}`,
+                );
+                if (ok) setRenaming(null);
+              }}
+            >
+              <label className="field-label">
+                Rename local branch {renaming.name}
+                <input className="input mono" value={branchName} onChange={(e) => setBranchName(e.target.value)} />
+              </label>
+              {renaming.upstream && (
+                <span className="muted">The upstream stays {renaming.upstream}.</span>
+              )}
+              <div className="row" style={{ gap: 6 }}>
+                <button className="btn btn-sm btn-primary" type="submit"
+                  disabled={Boolean(busyAction) || !branchName.trim() || branchName.trim() === renaming.name}>
+                  Rename
+                </button>
+                <button className="btn btn-sm" type="button" onClick={() => setRenaming(null)}>Cancel</button>
+              </div>
+            </form>
+          )}
           <div className="data-table-wrap">
             <table className="data-table">
               <thead>
@@ -109,6 +194,16 @@ export function BranchesView() {
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       <div className="row" style={{ justifyContent: 'flex-end', gap: 4 }}>
+                        <button
+                          type="button"
+                          className="icon-btn"
+                          title="Rename local branch"
+                          aria-label={`Rename local branch ${b.name}`}
+                          disabled={Boolean(busyAction)}
+                          onClick={() => { setRenaming(b); setBranchName(b.name); }}
+                        >
+                          <Pencil size={12} />
+                        </button>
                         {!b.isCurrent && (
                           <>
                             <button
@@ -123,10 +218,9 @@ export function BranchesView() {
                             <button
                               type="button"
                               className="btn btn-sm btn-ghost"
-                              title={`Merge ${b.name} into current branch`}
-                              onClick={() =>
-                                runRepoAction('merge', (id) => api.mergeBranch(id, b.name), `Merged ${b.name}`)
-                              }
+                              disabled={!currentBranch || Boolean(busyAction)}
+                              title={`Merge ${b.name} into ${currentBranch ?? 'the current branch'}`}
+                              onClick={() => confirmMerge(b)}
                             >
                               <GitMerge size={12} /> Merge
                             </button>
@@ -134,17 +228,10 @@ export function BranchesView() {
                               type="button"
                               className="icon-btn"
                               style={{ width: 24, height: 24 }}
-                              title="Delete branch"
-                              onClick={() =>
-                                askConfirm({
-                                  title: `Delete branch "${b.name}"?`,
-                                  description: 'Git will prevent deleting unmerged branches unless forced.',
-                                  confirmLabel: 'Delete',
-                                  danger: true,
-                                  onConfirm: () =>
-                                    runRepoAction('del-branch', (id) => api.deleteBranch(id, b.name, false)),
-                                })
-                              }
+                              title="Delete local branch"
+                              aria-label={`Delete local branch ${b.name}`}
+                              disabled={Boolean(busyAction)}
+                              onClick={() => confirmDelete(b)}
                             >
                               <Trash2 size={12} />
                             </button>
@@ -367,25 +454,44 @@ export function BranchesView() {
           <section className="panel-card col" style={{ gap: 10 }}>
             <strong style={{ fontSize: 13 }}>Remote Branches ({remoteBranches.length})</strong>
             <div className="row" style={{ flexWrap: 'wrap', gap: 6 }}>
-              {remoteBranches.map((rb) => (
-                <button
-                  key={rb.name}
-                  type="button"
-                  className="btn btn-sm"
-                  title="Checkout tracking local branch"
-                  onClick={() => {
-                    const localName = rb.name.includes('/') ? rb.name.split('/').slice(1).join('/') : rb.name;
-                    runRepoAction(
-                      'track',
-                      (id) => api.checkoutBranch(id, localName, rb.name),
-                      `Tracking ${rb.name}`,
-                    );
-                  }}
-                >
-                  <GitBranch size={11} />
-                  <span className="mono">{rb.name}</span>
-                </button>
-              ))}
+              {remoteBranches.map((rb) => {
+                const remote = remotes
+                  .filter((r) => rb.name.startsWith(`${r.name}/`))
+                  .sort((a, b) => b.name.length - a.name.length)[0];
+                const localName = remote ? rb.name.slice(remote.name.length + 1) : '';
+                return (
+                  <div key={rb.name} className="row" style={{ gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={!localName || Boolean(busyAction)}
+                      title="Checkout tracking local branch"
+                      onClick={() => runRepoAction(
+                        'track',
+                        (id) => api.checkoutBranch(id, localName, `refs/remotes/${rb.name}`),
+                        `Tracking ${rb.name}`,
+                      )}
+                    >
+                      <GitBranch size={11} />
+                      <span className="mono">{rb.name}</span>
+                    </button>
+                    <button type="button" className="icon-btn"
+                      aria-label={`Merge ${rb.name} into current branch`}
+                      title="Merge last fetched commit into current branch"
+                      disabled={!currentBranch || Boolean(busyAction)}
+                      onClick={() => confirmMerge(rb)}>
+                      <GitMerge size={12} />
+                    </button>
+                    <button type="button" className="icon-btn"
+                      aria-label={`Delete remote branch ${rb.name}`}
+                      title="Delete remote branch"
+                      disabled={!remote || Boolean(busyAction)}
+                      onClick={() => confirmDelete({ ...rb, remoteName: remote?.name ?? null })}>
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                );
+              })}
             </div>
           </section>
         )}

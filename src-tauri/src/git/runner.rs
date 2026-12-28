@@ -188,7 +188,7 @@ impl GitRunner {
         let started = Instant::now();
         let is_network = is_network_git_cmd(args);
         let timeout = self.command_timeout(args);
-        let inject_ssh_opts = emit_log && is_network && !self.has_custom_ssh_command(cwd).await;
+        let inject_ssh_opts = is_network && !self.has_custom_ssh_command(cwd).await;
 
         let mut cmd = Command::new(&self.git_bin);
         self.apply_env(&mut cmd);

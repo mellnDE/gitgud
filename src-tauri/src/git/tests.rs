@@ -379,7 +379,7 @@ async fn test_end_to_end_git_workflow_and_conflicts() {
         .await
         .unwrap();
 
-    let merge_res = operations::merge_branch(&runner, &repo, "feature").await;
+    let merge_res = operations::merge_branch(&runner, &repo, "refs/heads/feature", "main").await;
     assert!(merge_res.is_err());
 
     let wt = operations::get_working_tree(&runner, &repo).await.unwrap();
@@ -396,6 +396,248 @@ async fn test_end_to_end_git_workflow_and_conflicts() {
     let final_wt = operations::get_working_tree(&runner, &repo).await.unwrap();
     assert_eq!(final_wt.merge_state, "none");
     assert!(final_wt.conflicts.is_empty());
+}
+
+#[tokio::test]
+async fn test_branch_actions_with_distinct_fetch_and_push_targets() {
+    let tmp = TempDir::new().unwrap();
+    let work = tmp.path().join("work");
+    let fetch = tmp.path().join("fetch.git");
+    let push = tmp.path().join("push.git");
+    let runner = GitRunner::with_options("git".into(), None, true, String::new());
+    fs::create_dir(&work).unwrap();
+    for remote in [&fetch, &push] {
+        fs::create_dir(remote).unwrap();
+        runner
+            .run(remote, None, &["init", "--bare", "-b", "main"], None)
+            .await
+            .unwrap();
+    }
+    setup_repo_with_identity(&runner, &work).await;
+    let repo = TrackedRepo {
+        id: "branches".into(),
+        name: "work".into(),
+        path: work.to_string_lossy().into_owned(),
+        pinned: false,
+        color: String::new(),
+        added_at: 0,
+    };
+    runner
+        .run(
+            &work,
+            None,
+            &["commit", "--allow-empty", "-m", "Initial"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["remote", "add", "team/upstream", &fetch.to_string_lossy()],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "team/upstream",
+                &push.to_string_lossy(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["push", &fetch.to_string_lossy(), "main:refs/heads/main"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(&work, None, &["push", "team/upstream", "main"], None)
+        .await
+        .unwrap();
+    operations::create_branch(&runner, &repo, "topic/old", None, true)
+        .await
+        .unwrap();
+    fs::write(work.join("topic.txt"), "feature").unwrap();
+    operations::stage_all(&runner, &repo).await.unwrap();
+    operations::commit_changes(&runner, &repo, "Add feature", false)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["push", "-u", "team/upstream", "topic/old"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["push", &fetch.to_string_lossy(), "topic/old"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(&work, None, &["fetch", "team/upstream"], None)
+        .await
+        .unwrap();
+
+    let invalid = operations::rename_branch(&runner, &repo, "topic/old", "bad name")
+        .await
+        .unwrap_err();
+    assert!(invalid.to_string().contains("Git does not allow"));
+    operations::rename_branch(&runner, &repo, "topic/old", "topic/new")
+        .await
+        .unwrap();
+    let branches = operations::list_branches(&runner, &repo).await.unwrap();
+    assert!(branches.iter().any(|branch| branch.is_current
+        && branch.name == "topic/new"
+        && branch.upstream.as_deref() == Some("team/upstream/topic/old")));
+
+    operations::checkout_branch(&runner, &repo, "main", None)
+        .await
+        .unwrap();
+    runner
+        .run(
+            &work,
+            None,
+            &["branch", "--unset-upstream", "topic/new"],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        operations::delete_branch(&runner, &repo, "topic/new", false, false, None)
+            .await
+            .is_err()
+    );
+    let source = "refs/remotes/team/upstream/topic/old";
+    assert!(
+        operations::merge_branch(&runner, &repo, source, "topic/new")
+            .await
+            .is_err()
+    );
+    assert!(!work.join("topic.txt").exists());
+    operations::merge_branch(&runner, &repo, source, "main")
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(work.join("topic.txt")).unwrap(),
+        "feature"
+    );
+    operations::delete_branch(&runner, &repo, "topic/new", false, false, None)
+        .await
+        .unwrap();
+
+    runner
+        .run(
+            &push,
+            None,
+            &["symbolic-ref", "HEAD", "refs/heads/topic/old"],
+            None,
+        )
+        .await
+        .unwrap();
+    let error = operations::delete_branch(
+        &runner,
+        &repo,
+        "team/upstream/topic/old",
+        false,
+        true,
+        Some("team/upstream"),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("default branch"));
+    runner
+        .run(
+            &push,
+            None,
+            &["symbolic-ref", "HEAD", "refs/heads/main"],
+            None,
+        )
+        .await
+        .unwrap();
+    runner
+        .run(
+            &push,
+            None,
+            &["config", "receive.denyDeletes", "true"],
+            None,
+        )
+        .await
+        .unwrap();
+    let error = operations::delete_branch(
+        &runner,
+        &repo,
+        "team/upstream/topic/old",
+        false,
+        true,
+        Some("team/upstream"),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("deletion prohibited"));
+    runner
+        .run(
+            &push,
+            None,
+            &["config", "receive.denyDeletes", "false"],
+            None,
+        )
+        .await
+        .unwrap();
+    operations::delete_branch(
+        &runner,
+        &repo,
+        "team/upstream/topic/old",
+        false,
+        true,
+        Some("team/upstream"),
+    )
+    .await
+    .unwrap();
+    for (remote, expected_code) in [(&push, 1), (&fetch, 0)] {
+        let exists = runner
+            .run_allow_codes(
+                remote,
+                None,
+                &["show-ref", "--verify", "--quiet", "refs/heads/topic/old"],
+                None,
+                &[0, 1],
+            )
+            .await
+            .unwrap();
+        assert_eq!(exists.exit_code, expected_code);
+    }
+}
+
+#[test]
+fn test_missing_editor_explains_how_to_configure_it() {
+    let tmp = TempDir::new().unwrap();
+    let executable = tmp.path().join("missing-gitgud-editor");
+    let error =
+        operations::open_in_editor(&tmp.path().to_string_lossy(), &executable.to_string_lossy())
+            .unwrap_err();
+    assert!(error.to_string().contains("was not found"));
+    assert!(error.to_string().contains("Settings"));
 }
 
 #[test]

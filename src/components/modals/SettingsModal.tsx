@@ -11,6 +11,7 @@ export function SettingsModal() {
     clearSettingsFocusSection,
     setSettingsModalOpen,
     settings,
+    activeRepoId,
     updateSettings,
     setUiZoom,
     adjustUiZoom,
@@ -305,14 +306,28 @@ export function SettingsModal() {
 
           <div style={{ borderTop: '1px solid var(--border-subtle)', paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 10 }}>
             <label className="field-label">
-              Preferred External Editor Command
+              External Editor Executable
               <input
                 className="input mono"
-                placeholder="code, cursor, zed, subl…"
+                placeholder="System default"
                 value={settings.preferredEditor}
                 onChange={(e) => updateSettings({ preferredEditor: e.target.value })}
               />
             </label>
+            <div className="row" style={{ gap: 8, flexWrap: 'wrap' }}>
+              <span className="muted">Enter a program name or full executable path. Leave empty for the system default.</span>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={!activeRepoId || !settings.preferredEditor.trim()}
+                onClick={() => {
+                  if (!activeRepoId) return;
+                  void api.openInEditor(activeRepoId).catch((error) => pushToast('error', String(error)));
+                }}
+              >
+                Test editor with current repository
+              </button>
+            </div>
             <label className="field-label">
               Git Binary Path
               <input

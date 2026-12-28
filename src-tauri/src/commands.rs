@@ -1,5 +1,5 @@
 use std::collections::{HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -661,10 +661,11 @@ pub async fn merge_branch(
     state: State<'_, AppState>,
     repo_id: String,
     source: String,
+    expected_target: String,
 ) -> Result<String, AppError> {
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
-    operations::merge_branch(&runner, &repo, &source).await
+    operations::merge_branch(&runner, &repo, &source, &expected_target).await
 }
 
 #[tauri::command]
@@ -959,10 +960,58 @@ pub async fn detect_git_version(state: State<'_, AppState>) -> Result<String, Ap
     operations::detect_git_version(&runner).await
 }
 
+fn open_with_system(path: &Path) -> Result<(), AppError> {
+    tauri_plugin_opener::open_path(path, None::<&str>).map_err(|error| {
+        AppError::InvalidInput(format!("Could not open with the system default: {error}"))
+    })
+}
+
 #[tauri::command]
-pub async fn open_in_editor(state: State<'_, AppState>, path: String) -> Result<(), AppError> {
+pub async fn open_repo_folder(state: State<'_, AppState>, repo_id: String) -> Result<(), AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let root = Path::new(&repo.path);
+    if !root.is_dir() {
+        return Err(AppError::InvalidPath(format!(
+            "Repository folder '{}' is unavailable.",
+            repo.path
+        )));
+    }
+    open_with_system(root)
+}
+
+#[tauri::command]
+pub async fn open_in_editor(
+    state: State<'_, AppState>,
+    repo_id: String,
+    file_path: Option<String>,
+) -> Result<(), AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    let root = Path::new(&repo.path);
+    let path = if let Some(file_path) = file_path {
+        let path = operations::ensure_safe_relative_path(root, &file_path)?.canonicalize()?;
+        if !path.starts_with(root.canonicalize()?) || !path.is_file() {
+            return Err(AppError::InvalidPath(
+                "Select a file inside the repository.".into(),
+            ));
+        }
+        PathBuf::from(operations::strip_windows_verbatim_prefix(
+            &path.to_string_lossy(),
+        ))
+    } else {
+        if !root.is_dir() {
+            return Err(AppError::InvalidPath(format!(
+                "Repository folder '{}' is unavailable.",
+                repo.path
+            )));
+        }
+        root.to_path_buf()
+    };
     let editor = state.config.read().await.settings.preferred_editor.clone();
-    operations::open_in_editor(&path, &editor)
+    if editor.trim().is_empty() {
+        open_with_system(&path)
+    } else {
+        operations::open_in_editor(&path.to_string_lossy(), &editor)
+    }
 }
 
 #[tauri::command]

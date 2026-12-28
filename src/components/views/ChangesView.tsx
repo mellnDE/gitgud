@@ -209,9 +209,9 @@ export function ChangesView() {
                       <button
                         type="button"
                         className="btn btn-sm btn-ghost"
-                        title="Open in Editor"
+                        title="Open file in editor or default application"
                         onClick={() =>
-                          api.openInEditor(`${activeRepo.path}/${f.path}`).catch((e) => pushToast('error', String(e)))
+                          api.openInEditor(activeRepo.id, f.path).catch((e) => pushToast('error', String(e)))
                         }
                       >
                         <Code2 size={11} />
