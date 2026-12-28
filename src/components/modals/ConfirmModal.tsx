@@ -13,18 +13,18 @@ export function ConfirmModal() {
 
   return (
     <div className="modal-backdrop" onClick={() => askConfirm(null)}>
-      <div className="modal-card" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
+      <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="confirm-title" style={{ maxWidth: 420 }} onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="modal-title row" style={{ gap: 8 }}>
+          <h2 id="confirm-title" className="modal-title row" style={{ gap: 8 }}>
             {confirmRequest.danger && <AlertTriangle size={16} style={{ color: 'var(--danger-text)' }} />}
             {confirmRequest.title}
           </h2>
-          <button type="button" className="icon-btn" onClick={() => askConfirm(null)}>
+          <button type="button" className="icon-btn" aria-label="Close confirmation" onClick={() => askConfirm(null)}>
             <X size={15} />
           </button>
         </div>
         <div className="modal-body">
-          <p className="secondary" style={{ margin: 0, fontSize: 13 }}>
+          <p className="secondary" style={{ margin: 0, fontSize: 13, whiteSpace: 'pre-line', overflowWrap: 'anywhere' }}>
             {confirmRequest.description}
           </p>
         </div>

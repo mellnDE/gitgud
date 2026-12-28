@@ -4,5 +4,6 @@ pub mod parsers;
 pub mod runner;
 pub mod ssh_env;
 
+pub mod switch_changes;
 #[cfg(test)]
 mod tests;

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { ResetModal } from '../modals/ResetModal';
 import {
   GitBranch,
   GitCommitHorizontal,
@@ -90,10 +91,12 @@ export function CommitGraphView() {
     pendingCommitSha,
     clearPendingCommitSha,
     runRepoAction,
-    askConfirm,
+    busyAction,
     pushToast,
   } = useAppStore();
 
+  const [reset, setReset] = useState<{ repoId: string; branch: string | null; commit: CommitDetail } | null>(null);
+  const [branchRepo, setBranchRepo] = useState<string | null>(null);
   const [commits, setCommits] = useState<CommitEntry[]>([]);
   const [branches, setBranches] = useState<BranchInfo[]>([]);
   const [branchFilter, setBranchFilter] = useState('__all__');
@@ -114,8 +117,12 @@ export function CommitGraphView() {
     if (!activeRepoId) return;
     api
       .listBranches(activeRepoId)
-      .then((list) => setBranches(list.filter((b) => !b.isRemote)))
-      .catch(() => {});
+      .then((list) => {
+        if (useAppStore.getState().activeRepoId !== activeRepoId) return;
+        setBranches(list.filter((b) => !b.isRemote));
+        setBranchRepo(activeRepoId);
+      })
+      .catch(() => setBranchRepo(null));
   }, [activeRepoId, refreshNonce]);
 
   useEffect(() => {
@@ -184,6 +191,18 @@ export function CommitGraphView() {
 
   return (
     <div className="graph-layout">
+      {reset && reset.repoId === activeRepoId && (
+        <ResetModal branch={reset.branch} sha={reset.commit.sha} subject={reset.commit.subject}
+          onClose={() => setReset(null)}
+          onReset={(mode) => {
+            setReset(null);
+            void runRepoAction('reset', (id) => {
+              if (id !== reset.repoId) throw new Error('The active repository changed. Open Reset again.');
+              return api.resetToCommit(id, reset.commit.sha, mode, reset.branch);
+            }, `Reset to ${reset.commit.shortSha}`);
+          }}
+        />
+      )}
       <div className="graph-toolbar">
         <div style={{ position: 'relative' }}>
           <Search
@@ -310,17 +329,15 @@ export function CommitGraphView() {
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm btn-danger"
-                  onClick={() =>
-                    askConfirm({
-                      title: `Reset current branch to ${detail.shortSha}?`,
-                      description: 'Hard reset discards all uncommitted working tree changes.',
-                      confirmLabel: 'Hard Reset',
-                      danger: true,
-                      onConfirm: () =>
-                        runRepoAction('reset', (id) => api.resetToCommit(id, detail.sha, 'hard'), `Reset to ${detail.shortSha}`),
-                    })
-                  }
+                  className="btn btn-sm"
+                  disabled={Boolean(busyAction) || !activeRepoId || branchRepo !== activeRepoId}
+                  onClick={() => {
+                    if (activeRepoId) setReset({
+                      repoId: activeRepoId,
+                      branch: branches.find((branch) => branch.isCurrent)?.name ?? null,
+                      commit: detail,
+                    });
+                  }}
                 >
                   Reset
                 </button>

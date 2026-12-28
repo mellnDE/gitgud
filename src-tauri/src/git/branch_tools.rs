@@ -38,6 +38,8 @@ pub struct WorktreeInfo {
     bare: bool,
     locked: bool,
     prunable: bool,
+    is_main: bool,
+    is_current: bool,
 }
 
 async fn commit_for_ref(
@@ -232,10 +234,12 @@ pub async fn list_worktrees(
             &[0],
         )
         .await?;
+    let current = Path::new(&repo.path).canonicalize()?;
     Ok(result
         .stdout
         .split("\0\0")
-        .filter_map(|item| {
+        .enumerate()
+        .filter_map(|(index, item)| {
             let path = item.split('\0').next()?.strip_prefix("worktree ")?;
             let mut entry = WorktreeInfo {
                 path: path.to_owned(),
@@ -244,6 +248,10 @@ pub async fn list_worktrees(
                 bare: false,
                 locked: false,
                 prunable: false,
+                is_main: index == 0,
+                is_current: Path::new(path)
+                    .canonicalize()
+                    .is_ok_and(|path| path == current),
             };
             for field in item.split('\0').skip(1) {
                 match field.split_once(' ').unwrap_or((field, "")) {
@@ -298,5 +306,31 @@ pub async fn add_worktree(
             .run(root, meta, &["worktree", "add", "--", path, branch], None)
             .await?;
     }
+    Ok(())
+}
+
+pub async fn remove_worktree(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    path: &str,
+) -> Result<(), AppError> {
+    let entry = list_worktrees(runner, repo)
+        .await?
+        .into_iter()
+        .find(|entry| entry.path == path)
+        .ok_or_else(|| AppError::InvalidPath("Choose a listed worktree.".into()))?;
+    if entry.is_main || entry.is_current {
+        return Err(AppError::InvalidInput(
+            "The main worktree and the open worktree are protected.".into(),
+        ));
+    }
+    runner
+        .run(
+            Path::new(&repo.path),
+            Some((&repo.id, &repo.name)),
+            &["worktree", "remove", "--", path],
+            None,
+        )
+        .await?;
     Ok(())
 }

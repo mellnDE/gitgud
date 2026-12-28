@@ -1475,3 +1475,409 @@ async fn canary_branch_tools_cover_publish_compare_reflog_and_worktrees() {
     .await
     .is_err());
 }
+
+struct BranchActionRepo {
+    _dir: TempDir,
+    runner: GitRunner,
+    repo: TrackedRepo,
+}
+
+impl BranchActionRepo {
+    async fn new() -> Self {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir(&root).unwrap();
+        let runner = GitRunner::with_options("git".into(), None, false, String::new());
+        setup_repo_with_identity(&runner, &root).await;
+        let fixture = Self {
+            _dir: dir,
+            runner,
+            repo: TrackedRepo {
+                id: "branch-actions".into(),
+                name: "repo".into(),
+                path: root.to_str().unwrap().into(),
+                pinned: false,
+                color: String::new(),
+                added_at: 0,
+            },
+        };
+        fixture.write("app", "base\n");
+        fixture.write(".gitignore", "*.ignored\n");
+        fixture.git(&["add", "--all"]).await;
+        fixture.git(&["commit", "-m", "Initial commit"]).await;
+        fixture.git(&["branch", "dev"]).await;
+        fixture
+    }
+
+    fn root(&self) -> &Path {
+        Path::new(&self.repo.path)
+    }
+
+    fn write(&self, path: &str, content: &str) {
+        fs::write(self.root().join(path), content).unwrap();
+    }
+
+    async fn git(&self, args: &[&str]) -> String {
+        self.runner
+            .run(self.root(), None, args, None)
+            .await
+            .unwrap()
+            .stdout
+    }
+
+    async fn linked(&self, branch: &str) -> TrackedRepo {
+        let path = self._dir.path().join("linked checkout");
+        let path = path.to_str().unwrap();
+        self.git(&["worktree", "add", "-b", branch, path, "HEAD"])
+            .await;
+        TrackedRepo {
+            id: "linked".into(),
+            path: path.into(),
+            ..self.repo.clone()
+        }
+    }
+
+    async fn switch(&self, to: &str) -> Result<(), crate::models::AppError> {
+        crate::git::switch_changes::switch_and_restore(&self.runner, &self.repo, to).await
+    }
+
+    async fn edit(&self, label: &str) -> (String, String, String) {
+        self.write("app", &format!("{label} staged\n"));
+        self.git(&["add", "app"]).await;
+        self.write("app", &format!("{label} staged\n{label} unstaged\n"));
+        self.write("untracked", label);
+        self.diffs().await
+    }
+
+    async fn diffs(&self) -> (String, String, String) {
+        (
+            self.git(&["diff", "--cached"]).await,
+            self.git(&["diff"]).await,
+            self.git(&["status", "--short"]).await,
+        )
+    }
+}
+
+#[tokio::test]
+async fn undo_local_dev_commit_keeps_exact_diff_staged_and_remote_unchanged() {
+    let fixture = BranchActionRepo::new().await;
+    let runner = &fixture.runner;
+    let repo = &fixture.repo;
+    fixture.git(&["checkout", "dev"]).await;
+    fixture.git(&["remote", "add", "origin", "."]).await;
+    fixture
+        .git(&["update-ref", "refs/remotes/origin/dev", "HEAD"])
+        .await;
+    fixture
+        .git(&["branch", "--set-upstream-to=origin/dev", "dev"])
+        .await;
+    let initial = operations::undo_last_commit_info(runner, repo)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(initial.contains("initial commit"), "{initial}");
+    let base = fixture.git(&["rev-parse", "origin/dev"]).await;
+    fixture.write("app", "zoom change\n");
+    fixture.git(&["commit", "-am", "Zoom changes"]).await;
+    let head = fixture.git(&["rev-parse", "HEAD"]).await;
+    let diff = fixture.git(&["diff", "HEAD^1", "HEAD"]).await;
+
+    let info = operations::undo_last_commit_info(runner, repo)
+        .await
+        .unwrap();
+    assert_eq!(info.branch, "dev");
+    assert_eq!(info.head, head.trim());
+    assert_eq!(info.target, base.trim());
+    assert!(!info.published);
+    assert_eq!(fixture.git(&["rev-parse", "HEAD"]).await, head);
+    assert!(fixture.git(&["status", "--short"]).await.is_empty());
+
+    fixture
+        .git(&["update-ref", "refs/remotes/origin/published-dev", "HEAD"])
+        .await;
+    assert!(
+        operations::undo_last_commit_info(runner, repo)
+            .await
+            .unwrap()
+            .published
+    );
+    fixture
+        .git(&["update-ref", "-d", "refs/remotes/origin/published-dev"])
+        .await;
+    let status = operations::get_working_tree(runner, repo).await.unwrap();
+    assert_eq!(status.ahead, 1);
+    operations::undo_last_commit(runner, repo, &info.branch, &info.head, &info.target)
+        .await
+        .unwrap();
+    assert_eq!(fixture.git(&["rev-parse", "dev"]).await, base);
+    assert_eq!(fixture.git(&["rev-parse", "origin/dev"]).await, base);
+    assert_eq!(fixture.git(&["diff", "--cached"]).await, diff);
+    assert!(fixture.git(&["diff"]).await.is_empty());
+    assert_eq!(
+        operations::get_working_tree(runner, repo)
+            .await
+            .unwrap()
+            .ahead,
+        0
+    );
+}
+
+#[tokio::test]
+async fn graph_reset_modes_control_index_and_working_tree() {
+    let fixture = BranchActionRepo::new().await;
+    let target = fixture.git(&["rev-parse", "HEAD"]).await;
+    fixture.write("app", "new\n");
+    fixture.git(&["commit", "-am", "Second commit"]).await;
+    for (mode, expected) in [("soft", "M  app\n"), ("mixed", " M app\n"), ("hard", "")] {
+        operations::reset_to_commit(&fixture.runner, &fixture.repo, target.trim(), mode)
+            .await
+            .unwrap();
+        assert_eq!(fixture.git(&["status", "--short"]).await, expected);
+    }
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("app")).unwrap(),
+        "base\n"
+    );
+}
+
+#[tokio::test]
+async fn switch_restores_exact_staging_for_both_branches_and_preserves_manual_stash() {
+    let fixture = BranchActionRepo::new().await;
+    fixture.write("app", "manual stash\n");
+    fixture.git(&["stash", "push", "-m", "manual"]).await;
+    let manual = fixture.git(&["stash", "list", "--format=%H %gs"]).await;
+    fixture.write("local.ignored", "do not move");
+    fixture.git(&["checkout", "dev"]).await;
+    let dev = fixture.edit("dev").await;
+
+    fixture.switch("main").await.unwrap();
+    assert!(fixture.git(&["status", "--short"]).await.is_empty());
+    assert!(!fixture.root().join("untracked").exists());
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("app")).unwrap(),
+        "base\n"
+    );
+    let main = fixture.edit("main").await;
+    fixture.switch("dev").await.unwrap();
+    assert_eq!(fixture.diffs().await, dev);
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("untracked")).unwrap(),
+        "dev"
+    );
+    fixture.switch("main").await.unwrap();
+    assert_eq!(fixture.diffs().await, main);
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("untracked")).unwrap(),
+        "main"
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("local.ignored")).unwrap(),
+        "do not move"
+    );
+    assert!(fixture
+        .git(&["stash", "list", "--format=%H %gs"])
+        .await
+        .ends_with(&manual));
+    assert!(!fixture
+        .git(&["stash", "list"])
+        .await
+        .contains("On main: GitGud"));
+}
+
+#[tokio::test]
+async fn unsuccessful_checkout_restores_source_and_keeps_ignored_files() {
+    let fixture = BranchActionRepo::new().await;
+    let linked = fixture.linked("occupied").await;
+    let before = fixture.edit("main").await;
+    let error = fixture.switch("occupied").await.unwrap_err().to_string();
+    assert!(error.contains("Checked out: main"), "{error}");
+    assert_eq!(fixture.git(&["branch", "--show-current"]).await, "main\n");
+    assert_eq!(fixture.diffs().await, before);
+    assert!(fixture.git(&["stash", "list"]).await.is_empty());
+
+    fs::write(Path::new(&linked.path).join("local.ignored"), "target").unwrap();
+    fixture
+        .runner
+        .run(
+            Path::new(&linked.path),
+            None,
+            &["add", "-f", "local.ignored"],
+            None,
+        )
+        .await
+        .unwrap();
+    fixture
+        .runner
+        .run(
+            Path::new(&linked.path),
+            None,
+            &["commit", "-m", "Track ignored name"],
+            None,
+        )
+        .await
+        .unwrap();
+    fixture.git(&["branch", "clash", "occupied"]).await;
+    fixture.write("local.ignored", "source");
+    assert!(fixture.switch("clash").await.is_err());
+    assert_eq!(fixture.diffs().await, before);
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("local.ignored")).unwrap(),
+        "source"
+    );
+}
+
+#[tokio::test]
+async fn switch_conflict_keeps_owned_snapshot_and_offers_retry() {
+    use crate::git::switch_changes;
+
+    let fixture = BranchActionRepo::new().await;
+    fixture.git(&["checkout", "dev"]).await;
+    let head = fixture.git(&["rev-parse", "HEAD"]).await;
+    fixture.write("app", "unsaved dev\n");
+    fixture.switch("main").await.unwrap();
+    let snapshot = fixture.git(&["stash", "list", "--format=%H %gs"]).await;
+    fixture.write("app", "committed change\n");
+    fixture.git(&["commit", "-am", "Change same line"]).await;
+    fixture.git(&["branch", "-f", "dev", "HEAD"]).await;
+
+    let error = fixture.switch("dev").await.unwrap_err().to_string();
+    assert!(error.contains("Checked out: dev"), "{error}");
+    assert!(error.contains("Restore Saved Changes"), "{error}");
+    assert!(fixture.git(&["status", "--short"]).await.contains("UU app"));
+    assert_eq!(
+        fixture.git(&["stash", "list", "--format=%H %gs"]).await,
+        snapshot
+    );
+    assert!(
+        switch_changes::has_saved_changes(&fixture.runner, &fixture.repo)
+            .await
+            .unwrap()
+    );
+    assert!(
+        switch_changes::restore_saved_changes(&fixture.runner, &fixture.repo)
+            .await
+            .is_err()
+    );
+
+    // Clean the failed application and put dev back on its original base to allow a retry.
+    fixture
+        .git(&["restore", "--source=HEAD", "--staged", "--worktree", "app"])
+        .await;
+    fixture.git(&["checkout", "main"]).await;
+    fixture.git(&["branch", "-f", "dev", head.trim()]).await;
+    fixture.git(&["checkout", "dev"]).await;
+    switch_changes::restore_saved_changes(&fixture.runner, &fixture.repo)
+        .await
+        .unwrap();
+    assert_eq!(fixture.git(&["status", "--short"]).await, " M app\n");
+    assert_eq!(
+        fs::read_to_string(fixture.root().join("app")).unwrap(),
+        "unsaved dev\n"
+    );
+    assert!(fixture.git(&["stash", "list"]).await.is_empty());
+}
+
+#[tokio::test]
+async fn switch_saves_the_same_branch_separately_in_two_worktrees() {
+    use crate::git::switch_changes;
+
+    let fixture = BranchActionRepo::new().await;
+    let linked = fixture.linked("linked").await;
+    fixture.git(&["checkout", "dev"]).await;
+    let first = fixture.edit("first checkout").await;
+    fixture.switch("main").await.unwrap();
+
+    let root = Path::new(&linked.path);
+    fixture
+        .runner
+        .run(root, None, &["checkout", "dev"], None)
+        .await
+        .unwrap();
+    assert!(!switch_changes::has_saved_changes(&fixture.runner, &linked)
+        .await
+        .unwrap());
+    fs::write(root.join("app"), "second checkout\n").unwrap();
+    fixture
+        .runner
+        .run(root, None, &["add", "app"], None)
+        .await
+        .unwrap();
+    switch_changes::switch_and_restore(&fixture.runner, &linked, "linked")
+        .await
+        .unwrap();
+
+    fixture.switch("dev").await.unwrap();
+    assert_eq!(fixture.diffs().await, first);
+    fixture.switch("main").await.unwrap();
+    switch_changes::switch_and_restore(&fixture.runner, &linked, "dev")
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .runner
+            .run(root, None, &["status", "--short"], None)
+            .await
+            .unwrap()
+            .stdout,
+        "M  app\n"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("app")).unwrap(),
+        "second checkout\n"
+    );
+}
+
+#[tokio::test]
+async fn worktree_removal_protects_open_main_dirty_untracked_and_locked_directories() {
+    use crate::git::branch_tools;
+
+    let fixture = BranchActionRepo::new().await;
+    let linked = fixture.linked("worktree-branch").await;
+    let linked_root = Path::new(&linked.path);
+    let branch = fixture.git(&["rev-parse", "worktree-branch"]).await;
+    let remove = |repo, path| branch_tools::remove_worktree(&fixture.runner, repo, path);
+
+    assert!(remove(&fixture.repo, &fixture.repo.path).await.is_err());
+    assert!(remove(&linked, &fixture.repo.path).await.is_err());
+    assert!(remove(&linked, &linked.path).await.is_err());
+
+    fs::write(linked_root.join("app"), "dirty").unwrap();
+    let error = remove(&fixture.repo, &linked.path)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("modified or untracked"), "{error}");
+    assert!(linked_root.exists());
+    fs::write(linked_root.join("app"), "base\n").unwrap();
+    fs::write(linked_root.join("untracked"), "new").unwrap();
+    assert!(remove(&fixture.repo, &linked.path).await.is_err());
+    assert!(linked_root.join("untracked").exists());
+    fs::remove_file(linked_root.join("untracked")).unwrap();
+
+    fixture
+        .git(&[
+            "worktree",
+            "lock",
+            "--reason",
+            "keep this worktree",
+            &linked.path,
+        ])
+        .await;
+    let error = remove(&fixture.repo, &linked.path)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("locked"), "{error}");
+    assert!(linked_root.exists());
+    fixture.git(&["worktree", "unlock", &linked.path]).await;
+    remove(&fixture.repo, &linked.path).await.unwrap();
+    assert!(!linked_root.exists());
+    assert_eq!(fixture.git(&["rev-parse", "worktree-branch"]).await, branch);
+    assert_eq!(
+        branch_tools::list_worktrees(&fixture.runner, &fixture.repo)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

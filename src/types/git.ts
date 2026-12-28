@@ -136,6 +136,14 @@ export interface ReflogEntry {
   message: string;
 }
 
+export interface UndoLastCommitInfo {
+  branch: string;
+  head: string;
+  target: string;
+  subject: string;
+  published: boolean;
+}
+
 export interface WorktreeInfo {
   path: string;
   branch: string | null;
@@ -143,6 +151,8 @@ export interface WorktreeInfo {
   bare: boolean;
   locked: boolean;
   prunable: boolean;
+  isMain: boolean;
+  isCurrent: boolean;
 }
 
 export interface RemoteInfo {

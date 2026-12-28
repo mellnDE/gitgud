@@ -25,6 +25,7 @@ export function TopBar() {
     summaries,
     activeRepoId,
     workingTree,
+    refreshNonce,
     settings,
     busyAction,
     fetchingAll,
@@ -39,7 +40,8 @@ export function TopBar() {
 
   const [customizeOpen, setCustomizeOpen] = useState(false);
   const [branchMenuOpen, setBranchMenuOpen] = useState(false);
-  const [branches, setBranches] = useState<BranchInfo[]>([]);
+  const [branchMenu, setBranchMenu] = useState<{ repoId: string; branches: BranchInfo[]; hasSaved: boolean } | null>(null);
+  const branches = branchMenu?.repoId === activeRepoId ? branchMenu?.branches ?? [] : [];
 
   const activeRepo = repos.find((r) => r.id === activeRepoId) ?? null;
   const activeSummary = summaries.find((s) => s.id === activeRepoId) ?? null;
@@ -50,11 +52,15 @@ export function TopBar() {
 
   useEffect(() => {
     if (!branchMenuOpen || !activeRepoId) return;
-    api
-      .listBranches(activeRepoId)
-      .then((list) => setBranches(list.filter((b) => !b.isRemote)))
-      .catch(() => {});
-  }, [branchMenuOpen, activeRepoId]);
+    let cancelled = false;
+    Promise.all([
+      api.listBranches(activeRepoId),
+      api.hasSavedBranchChanges(activeRepoId).catch(() => false),
+    ]).then(([list, hasSaved]) => {
+      if (!cancelled) setBranchMenu({ repoId: activeRepoId, branches: list.filter((b) => !b.isRemote), hasSaved });
+    }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [branchMenuOpen, activeRepoId, refreshNonce]);
 
   return (
     <header className="topbar">
@@ -79,7 +85,10 @@ export function TopBar() {
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => setBranchMenuOpen((v) => !v)}
+                onClick={() => {
+                  setBranchMenu(null);
+                  setBranchMenuOpen((v) => !v);
+                }}
                 title="Switch branch"
               >
                 <GitBranch size={13} />
@@ -91,25 +100,40 @@ export function TopBar() {
                   <div className="popover-header">Switch Branch</div>
                   <div className="popover-body" style={{ padding: 6, gap: 2 }}>
                     {branches.map((b) => (
-                      <button
-                        key={b.name}
-                        type="button"
-                        className={`nav-row-btn ${b.isCurrent ? 'active' : ''}`}
-                        onClick={async () => {
-                          setBranchMenuOpen(false);
-                          if (!b.isCurrent) {
-                            await runRepoAction(
-                              'checkout',
-                              (id) => api.checkoutBranch(id, b.name),
-                              `Switched to ${b.name}`,
-                            );
-                          }
-                        }}
-                      >
-                        <GitBranch size={12} />
-                        <span className="mono truncate">{b.name}</span>
-                      </button>
+                      <div key={b.name} className="row" style={{ gap: 6 }}>
+                        <button type="button" className={`nav-row-btn ${b.isCurrent ? 'active' : ''}`}
+                          disabled={Boolean(busyAction) || b.isCurrent}
+                          onClick={() => {
+                            setBranchMenuOpen(false);
+                            void runRepoAction('checkout', (id) => api.checkoutBranch(id, b.name), `Switched to ${b.name}`);
+                          }}>
+                          <GitBranch size={12} />
+                          <span className="mono truncate">{b.name}</span>
+                        </button>
+                        {!b.isCurrent && branches.some((branch) => branch.isCurrent) && (
+                          <button type="button" className="btn btn-sm" style={{ flexShrink: 0 }}
+                            aria-label={`Switch & Restore Changes to ${b.name}`}
+                            disabled={Boolean(busyAction)}
+                            onClick={() => {
+                              setBranchMenuOpen(false);
+                              void runRepoAction('switch-and-restore', (id) => api.switchBranchAndRestore(id, b.name),
+                                `Switched to ${b.name}`, { refreshOnFailure: true });
+                            }}>
+                            Switch &amp; Restore Changes
+                          </button>
+                        )}
+                      </div>
                     ))}
+                    {branchMenu?.repoId === activeRepoId && branchMenu?.hasSaved && (
+                      <button type="button" className="btn btn-sm" disabled={Boolean(busyAction)}
+                        onClick={() => {
+                          setBranchMenuOpen(false);
+                          void runRepoAction('restore-saved-changes', api.restoreSavedBranchChanges,
+                            `Restored saved changes for ${currentBranch}`, { refreshOnFailure: true });
+                        }}>
+                        Restore Saved Changes
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

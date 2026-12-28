@@ -4,12 +4,12 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use tauri::{AppHandle, Manager, State};
-use tokio::sync::{broadcast, RwLock};
+use tokio::sync::{broadcast, Mutex, RwLock};
 use uuid::Uuid;
 
 use crate::git::runner::GitRunner;
 use crate::git::ssh_env;
-use crate::git::{branch_tools, operations};
+use crate::git::{branch_tools, operations, switch_changes};
 use crate::models::{
     ActivityData, AnalyticsData, AppConfig, AppError, AppSettings, BlameLine, BranchInfo,
     CommandLogEntry, CommitDetail, CommitEntry, CustomCommandResult, DiffResult, DiscoveredRepo,
@@ -30,6 +30,7 @@ pub struct AppState {
     pub log_tx: broadcast::Sender<CommandLogEntry>,
     pub recent_logs: Arc<RwLock<VecDeque<CommandLogEntry>>>,
     pub watcher: RepoWatcher,
+    pub branch_switch_lock: Mutex<()>,
     pub cancel_tx: tokio::sync::watch::Sender<u64>,
 }
 
@@ -643,9 +644,41 @@ pub async fn checkout_branch(
     name: String,
     track_remote: Option<String>,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::checkout_branch(&runner, &repo, &name, track_remote.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn switch_branch_and_restore(
+    state: State<'_, AppState>,
+    repo_id: String,
+    name: String,
+) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
+    let repo = state.find_repo(&repo_id).await?;
+    switch_changes::switch_and_restore(&state.runner().await, &repo, &name).await
+}
+
+#[tauri::command]
+pub async fn has_saved_branch_changes(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<bool, AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
+    let repo = state.find_repo(&repo_id).await?;
+    switch_changes::has_saved_changes(&state.runner().await, &repo).await
+}
+
+#[tauri::command]
+pub async fn restore_saved_branch_changes(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
+    let repo = state.find_repo(&repo_id).await?;
+    switch_changes::restore_saved_changes(&state.runner().await, &repo).await
 }
 
 #[tauri::command]
@@ -656,6 +689,7 @@ pub async fn create_branch(
     start_point: Option<String>,
     checkout: bool,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::create_branch(&runner, &repo, &name, start_point.as_deref(), checkout).await
@@ -710,6 +744,17 @@ pub async fn list_worktrees(
 ) -> Result<Vec<branch_tools::WorktreeInfo>, AppError> {
     let repo = state.find_repo(&repo_id).await?;
     branch_tools::list_worktrees(&state.runner().await, &repo).await
+}
+
+#[tauri::command]
+pub async fn remove_worktree(
+    state: State<'_, AppState>,
+    repo_id: String,
+    path: String,
+) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
+    let repo = state.find_repo(&repo_id).await?;
+    branch_tools::remove_worktree(&state.runner().await, &repo, &path).await
 }
 
 #[tauri::command]
@@ -920,14 +965,51 @@ pub async fn revert_commit(
 }
 
 #[tauri::command]
+pub async fn undo_last_commit_info(
+    state: State<'_, AppState>,
+    repo_id: String,
+) -> Result<operations::UndoLastCommit, AppError> {
+    let repo = state.find_repo(&repo_id).await?;
+    operations::undo_last_commit_info(&state.runner().await, &repo).await
+}
+
+#[tauri::command]
+pub async fn undo_last_commit(
+    state: State<'_, AppState>,
+    repo_id: String,
+    branch: String,
+    head: String,
+    target: String,
+) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
+    let repo = state.find_repo(&repo_id).await?;
+    operations::undo_last_commit(&state.runner().await, &repo, &branch, &head, &target).await
+}
+
+#[tauri::command]
 pub async fn reset_to_commit(
     state: State<'_, AppState>,
     repo_id: String,
     sha: String,
     mode: String,
+    branch: Option<String>,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
+    let output = runner
+        .run_silent(
+            Path::new(&repo.path),
+            &["symbolic-ref", "-q", "HEAD"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+    if output.stdout.trim().strip_prefix("refs/heads/") != branch.as_deref() {
+        return Err(AppError::InvalidInput(
+            "The checked-out branch changed. Open Reset again.".into(),
+        ));
+    }
     operations::reset_to_commit(&runner, &repo, &sha, &mode).await
 }
 
@@ -948,6 +1030,7 @@ pub async fn create_stash(
     message: Option<String>,
     include_untracked: bool,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::create_stash(&runner, &repo, message.as_deref(), include_untracked).await
@@ -970,6 +1053,7 @@ pub async fn apply_stash(
     repo_id: String,
     stash_ref: String,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::apply_stash(&runner, &repo, &stash_ref).await
@@ -981,6 +1065,7 @@ pub async fn pop_stash(
     repo_id: String,
     stash_ref: String,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::pop_stash(&runner, &repo, &stash_ref).await
@@ -992,6 +1077,7 @@ pub async fn drop_stash(
     repo_id: String,
     stash_ref: String,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::drop_stash(&runner, &repo, &stash_ref).await
@@ -1004,6 +1090,7 @@ pub async fn branch_from_stash(
     stash_ref: String,
     branch_name: String,
 ) -> Result<(), AppError> {
+    let _guard = state.branch_switch_lock.lock().await;
     let repo = state.find_repo(&repo_id).await?;
     let runner = state.runner().await;
     operations::branch_from_stash(&runner, &repo, &stash_ref, &branch_name).await

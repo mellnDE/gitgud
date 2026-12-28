@@ -186,7 +186,7 @@ export function WorktreePanel({ repoId, branches }: Omit<Props, 'remotes'>) {
   const [selectedBranch, setSelectedBranch] = useState('');
   const [newBranch, setNewBranch] = useState('');
   const [error, setError] = useState('');
-  const { refreshNonce, busyAction, runRepoAction } = useAppStore();
+  const { refreshNonce, busyAction, runRepoAction, askConfirm } = useAppStore();
   const local = branches.filter((branch) => !branch.isRemote);
   const available = local.filter((branch) => !branch.isCurrent && !worktrees.some((tree) => !tree.prunable && tree.branch === branch.name));
   const start = local.some((branch) => branch.name === selectedBranch) ? selectedBranch : '';
@@ -217,6 +217,21 @@ export function WorktreePanel({ repoId, branches }: Omit<Props, 'remotes'>) {
               {tree.prunable && <span className="badge badge-neutral">unavailable</span>}
               <button type="button" className="btn btn-sm" disabled={tree.prunable}
                 onClick={() => void api.openWorktreeFolder(repoId, tree.path).catch((failure) => setError(String(failure)))}>Open Folder</button>
+              <button type="button" className="btn btn-sm btn-danger"
+                disabled={Boolean(busyAction) || tree.isMain || tree.isCurrent}
+                title={tree.isMain ? 'Main worktree' : tree.isCurrent ? 'Currently open worktree' : undefined}
+                onClick={() => askConfirm({
+                  title: 'Remove Worktree?',
+                  description: `${tree.path}\n${tree.branch ? `Branch: ${tree.branch}` : 'Detached HEAD'}\nGit will delete this working directory. The branch and its commits will be kept.`,
+                  confirmLabel: 'Remove Worktree',
+                  danger: true,
+                  onConfirm: () => runRepoAction('remove-worktree', (id) => {
+                    if (id !== repoId) throw new Error('The active repository changed. Open Remove Worktree again.');
+                    return api.removeWorktree(id, tree.path);
+                  }, 'Removed worktree'),
+                })}>
+                Remove Worktree
+              </button>
             </li>
           ))}
         </ul>

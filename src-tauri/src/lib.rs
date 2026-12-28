@@ -51,6 +51,7 @@ pub fn run() {
             let recent_logs = Arc::new(RwLock::new(VecDeque::<CommandLogEntry>::with_capacity(50)));
 
             let state = AppState {
+                branch_switch_lock: tokio::sync::Mutex::new(()),
                 config: Arc::clone(&config),
                 store,
                 log_tx: log_tx.clone(),
@@ -200,12 +201,16 @@ pub fn run() {
             commands::remove_remote,
             commands::list_branches,
             commands::checkout_branch,
+            commands::switch_branch_and_restore,
+            commands::has_saved_branch_changes,
+            commands::restore_saved_branch_changes,
             commands::create_branch,
             commands::publish_branch,
             commands::compare_branches,
             commands::list_head_reflog,
             commands::list_worktrees,
             commands::add_worktree,
+            commands::remove_worktree,
             commands::open_worktree_folder,
             commands::delete_branch,
             commands::rename_branch,
@@ -221,6 +226,8 @@ pub fn run() {
             commands::cherry_pick,
             commands::revert_commit,
             commands::reset_to_commit,
+            commands::undo_last_commit_info,
+            commands::undo_last_commit,
             commands::list_stashes,
             commands::create_stash,
             commands::get_stash_diff,

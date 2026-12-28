@@ -1943,6 +1943,112 @@ pub async fn revert_commit(
     Ok(())
 }
 
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndoLastCommit {
+    pub branch: String,
+    pub head: String,
+    pub target: String,
+    pub subject: String,
+    pub published: bool,
+}
+
+pub async fn undo_last_commit_info(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+) -> Result<UndoLastCommit, AppError> {
+    let root = Path::new(&repo.path);
+    let branch = runner
+        .run_silent(root, &["symbolic-ref", "--quiet", "HEAD"], None, &[0, 1])
+        .await?;
+    if branch.exit_code != 0 {
+        return Err(AppError::InvalidInput(
+            "Check out a branch before undoing a commit.".into(),
+        ));
+    }
+    let head = runner
+        .run_silent(
+            root,
+            &["rev-parse", "--verify", "--quiet", "HEAD"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+    if head.exit_code != 0 {
+        return Err(AppError::InvalidInput(
+            "This branch has no commits to undo.".into(),
+        ));
+    }
+    let parent = runner
+        .run_silent(
+            root,
+            &["rev-parse", "--verify", "--quiet", "HEAD^1"],
+            None,
+            &[0, 1],
+        )
+        .await?;
+    if parent.exit_code != 0 {
+        return Err(AppError::InvalidInput(
+            "This commit has no available parent. The initial commit cannot be undone.".into(),
+        ));
+    }
+    let head = head.stdout.trim();
+    let target = parent.stdout.trim();
+    let subject = runner
+        .run_silent(
+            root,
+            &["show", "-s", "--format=%s", target, "--"],
+            None,
+            &[0],
+        )
+        .await?;
+    let remotes = runner
+        .run_silent(
+            root,
+            &[
+                "for-each-ref",
+                "--count=1",
+                "--format=%(refname)",
+                "--contains",
+                head,
+                "refs/remotes/",
+            ],
+            None,
+            &[0],
+        )
+        .await?;
+    Ok(UndoLastCommit {
+        branch: branch
+            .stdout
+            .trim_end()
+            .strip_prefix("refs/heads/")
+            .ok_or_else(|| {
+                AppError::InvalidInput("Check out a local branch before undoing a commit.".into())
+            })?
+            .to_owned(),
+        head: head.to_owned(),
+        target: target.to_owned(),
+        subject: subject.stdout.trim_end().to_owned(),
+        published: !remotes.stdout.trim().is_empty(),
+    })
+}
+
+pub async fn undo_last_commit(
+    runner: &GitRunner,
+    repo: &TrackedRepo,
+    branch: &str,
+    head: &str,
+    target: &str,
+) -> Result<(), AppError> {
+    let current = undo_last_commit_info(runner, repo).await?;
+    if current.branch != branch || current.head != head || current.target != target {
+        return Err(AppError::InvalidInput(
+            "The checked-out branch or commit changed. Open Undo Last Commit again.".into(),
+        ));
+    }
+    reset_to_commit(runner, repo, "HEAD^1", "soft").await
+}
+
 pub async fn reset_to_commit(
     runner: &GitRunner,
     repo: &TrackedRepo,
@@ -1963,7 +2069,7 @@ pub async fn reset_to_commit(
         .run(
             Path::new(&repo.path),
             Some((&repo.id, &repo.name)),
-            &["reset", flag, sha],
+            &["reset", flag, sha, "--"],
             None,
         )
         .await?;

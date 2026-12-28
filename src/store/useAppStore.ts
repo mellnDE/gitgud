@@ -110,6 +110,7 @@ interface AppStoreState {
     label: string,
     fn: (repoId: string) => Promise<unknown>,
     successMsg?: string,
+    options?: { refreshOnFailure?: boolean },
   ) => Promise<boolean>;
   updateRepo: (repoId: string, patch: { name?: string; color?: string }) => Promise<boolean>;
   reorderRepos: (repoIds: string[]) => Promise<void>;
@@ -436,7 +437,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     await api.cancelActiveOperation().catch(() => {});
   },
 
-  runRepoAction: async (label, fn, successMsg) => {
+  runRepoAction: async (label, fn, successMsg, options) => {
     const repoId = get().activeRepoId;
     if (!repoId) return false;
     set({ busyAction: label });
@@ -447,6 +448,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
       if (successMsg) get().pushToast('success', successMsg);
       return true;
     } catch (err) {
+      if (options?.refreshOnFailure) {
+        await Promise.allSettled([get().refreshWorkingTree(repoId), get().refreshSummaries()]);
+        get().bumpRefresh();
+      }
       const msg = String(err);
       if (msg.includes('Cancelled:')) {
         get().pushToast('info', 'Operation cancelled');

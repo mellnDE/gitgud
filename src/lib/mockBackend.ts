@@ -26,6 +26,7 @@ import type {
   TrackedRepo,
   UpdateCheckResult,
   WorkingTreeStatus,
+  WorktreeInfo,
 } from '../types/git';
 import { PRESET_VISIBILITY } from './presets';
 
@@ -500,6 +501,11 @@ let mockTags: TagInfo[] = [
   { name: 'v0.0.1', targetSha: '02a5080', message: 'Initial scaffold', timestamp: NOW - DAY * 6, isAnnotated: false },
 ];
 
+const mockBranchChanges = new Map<string, Pick<WorkingTreeStatus, 'staged' | 'unstaged'>>();
+const mockBranchHeads = new Map<string, string>();
+const mockWorktrees = new Map<string, WorktreeInfo[]>();
+const branchKey = (repoId: unknown, branch: unknown) => JSON.stringify([repoId, branch]);
+
 let mockStashes: StashEntry[] = [
   {
     index: 0,
@@ -919,6 +925,28 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return undefined as T;
     case 'list_branches':
       return structuredClone(mockBranches) as T;
+    case 'has_saved_branch_changes':
+      return mockBranchChanges.has(branchKey(args.repoId, mockWorkingTrees[String(args.repoId)]?.branch)) as T;
+    case 'restore_saved_branch_changes': {
+      const tree = mockWorkingTrees[String(args.repoId)];
+      const key = branchKey(args.repoId, tree?.branch);
+      const saved = mockBranchChanges.get(key);
+      if (tree && saved) {
+        Object.assign(tree, saved);
+        mockBranchChanges.delete(key);
+      }
+      return undefined as T;
+    }
+    case 'switch_branch_and_restore': {
+      const tree = mockWorkingTrees[String(args.repoId)];
+      if (tree && (tree.staged.length || tree.unstaged.length)) {
+        mockBranchChanges.set(branchKey(args.repoId, tree.branch), { staged: tree.staged, unstaged: tree.unstaged });
+        tree.staged = [];
+        tree.unstaged = [];
+      }
+      await mockInvoke('checkout_branch', args);
+      return mockInvoke<T>('restore_saved_branch_changes', args);
+    }
     case 'checkout_branch':
       mockBranches = mockBranches.map((b) => ({ ...b, isCurrent: b.name === args.name && !b.isRemote }));
       if (mockWorkingTrees[String(args.repoId)]) {
@@ -955,9 +983,29 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
       return { baseOnly: 0, headOnly: 1, commits: [{ sha: 'a8f31c2', subject: 'Branch tip commit' }] } as T;
     case 'list_head_reflog':
       return [{ sha: 'a8f31c2', selector: 'HEAD@{0}', message: 'commit: Branch tip commit' }] as T;
-    case 'list_worktrees':
-      return [] as T;
-    case 'add_worktree':
+    case 'list_worktrees': {
+      const repo = mockConfig.repos.find((item) => item.id === args.repoId);
+      if (!repo) return [] as T;
+      const main = {
+        path: repo.path, branch: mockWorkingTrees[repo.id]?.branch ?? null, head: null,
+        bare: false, locked: false, prunable: false, isMain: true, isCurrent: true,
+      };
+      return [main, ...(mockWorktrees.get(repo.id) ?? [])] as T;
+    }
+    case 'add_worktree': {
+      const id = String(args.repoId);
+      const branch = String(args.newBranch ?? args.startPoint);
+      mockWorktrees.set(id, [...(mockWorktrees.get(id) ?? []), {
+        path: String(args.path), branch, head: mockBranches.find((item) => item.name === branch)?.lastCommitSha ?? null,
+        bare: false, locked: false, prunable: false, isMain: false, isCurrent: false,
+      }]);
+      return undefined as T;
+    }
+    case 'remove_worktree': {
+      const id = String(args.repoId);
+      mockWorktrees.set(id, (mockWorktrees.get(id) ?? []).filter((item) => item.path !== args.path));
+      return undefined as T;
+    }
     case 'open_worktree_folder':
       return undefined as T;
     case 'delete_branch':
@@ -1015,6 +1063,30 @@ export async function mockInvoke<T>(cmd: string, args: Record<string, unknown> =
     }
     case 'get_commit_file_diff':
       return structuredClone(sampleDiffs.default) as T;
+    case 'undo_last_commit_info': {
+      const tree = mockWorkingTrees[String(args.repoId)];
+      const branch = tree?.branch ?? 'main';
+      const key = branchKey(args.repoId, branch);
+      const head = mockCommits.find((item) => item.sha === mockBranchHeads.get(key)) ?? mockCommits[0];
+      const target = mockCommits.find((item) => item.sha === head.parents[0]);
+      if (!target) throw new Error('The initial commit cannot be undone.');
+      return { branch, head: head.sha, target: target.sha, subject: target.subject, published: head.refs.some((ref) => ref.kind === 'remote') } as T;
+    }
+    case 'undo_last_commit': {
+      const tree = mockWorkingTrees[String(args.repoId)];
+      if (tree) {
+        mockBranchHeads.set(branchKey(args.repoId, tree.branch), String(args.target));
+        const detail = await mockInvoke<CommitDetail>('get_commit_detail', { sha: args.head });
+        const staged = new Map(tree.staged.map((file) => [file.path, file]));
+        for (const { path, status } of detail.files) {
+          staged.set(path, { path, status, origPath: null, staged: true, unstaged: false, isUntracked: false, isConflict: false });
+        }
+        tree.staged = [...staged.values()];
+        tree.ahead = Math.max(0, tree.ahead - 1);
+      }
+      emitLog(String(args.repoId), 'git reset --soft HEAD^1');
+      return undefined as T;
+    }
     case 'cherry_pick':
     case 'revert_commit':
     case 'reset_to_commit':

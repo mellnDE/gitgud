@@ -25,6 +25,7 @@ export function ChangesView() {
     repoIdentity,
     settings,
     refreshNonce,
+    busyAction,
     runRepoAction,
     askConfirm,
     pushToast,
@@ -37,6 +38,7 @@ export function ChangesView() {
   const [summary, setSummary] = useState('');
   const [description, setDescription] = useState('');
   const [amend, setAmend] = useState(false);
+  const [loadingUndo, setLoadingUndo] = useState(false);
 
   // Auto-select first changed file when list refreshes
   useEffect(() => {
@@ -113,6 +115,30 @@ export function ChangesView() {
       setSummary('');
       setDescription('');
       setAmend(false);
+    }
+  };
+
+  const prepareUndo = async () => {
+    if (!activeRepoId) return;
+    setLoadingUndo(true);
+    try {
+      const undo = await api.undoLastCommitInfo(activeRepoId);
+      if (useAppStore.getState().activeRepoId !== activeRepoId) return;
+      askConfirm({
+        title: 'Undo Last Commit?',
+        description: `Branch: ${undo.branch}\nTarget commit: ${undo.target} — ${undo.subject}\nThe changes from the last commit will appear under Staged.${
+          undo.published ? '\nThis commit is already published. Undo changes your local branch history.' : ''
+        }`,
+        confirmLabel: 'Undo Last Commit',
+        onConfirm: () => runRepoAction('undo-last-commit', (id) => {
+          if (id !== activeRepoId) throw new Error('The active repository changed. Open Undo Last Commit again.');
+          return api.undoLastCommit(id, undo);
+        }, 'Last commit undone. Its changes are staged.'),
+      });
+    } catch (failure) {
+      pushToast('error', String(failure));
+    } finally {
+      setLoadingUndo(false);
     }
   };
 
@@ -399,6 +425,11 @@ export function ChangesView() {
               <input type="checkbox" checked={amend} onChange={toggleAmend} />
               Amend last commit
             </label>
+            <button type="button" className="btn btn-sm"
+              disabled={Boolean(busyAction) || loadingUndo || !activeRepoId}
+              onClick={() => void prepareUndo()}>
+              <RotateCcw size={12} /> Undo Last Commit
+            </button>
           </div>
           {repoIdentity && (() => {
             const matchedProf =

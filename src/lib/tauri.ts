@@ -31,6 +31,7 @@ import type {
   UpdateCheckResult,
   WorkingTreeStatus,
   WorktreeInfo,
+  UndoLastCommitInfo,
 } from '../types/git';
 
 export function isTauri(): boolean {
@@ -199,7 +200,12 @@ export const api = {
   compareBranches: (repoId: string, base: string, head: string) =>
     call<BranchComparison>('compare_branches', { repoId, base, head }),
   listHeadReflog: (repoId: string) => call<ReflogEntry[]>('list_head_reflog', { repoId }),
+  switchBranchAndRestore: (repoId: string, name: string) =>
+    call<void>('switch_branch_and_restore', { repoId, name }),
+  hasSavedBranchChanges: (repoId: string) => call<boolean>('has_saved_branch_changes', { repoId }),
+  restoreSavedBranchChanges: (repoId: string) => call<void>('restore_saved_branch_changes', { repoId }),
   listWorktrees: (repoId: string) => call<WorktreeInfo[]>('list_worktrees', { repoId }),
+  removeWorktree: (repoId: string, path: string) => call<void>('remove_worktree', { repoId, path }),
   addWorktree: (repoId: string, path: string, startPoint: string, newBranch?: string) =>
     call<void>('add_worktree', { repoId, path, startPoint, newBranch }),
   openWorktreeFolder: (repoId: string, path: string) =>
@@ -236,8 +242,11 @@ export const api = {
     call<DiffResult>('get_commit_file_diff', { repoId, sha, filePath }),
   cherryPick: (repoId: string, sha: string) => call<void>('cherry_pick', { repoId, sha }),
   revertCommit: (repoId: string, sha: string) => call<void>('revert_commit', { repoId, sha }),
-  resetToCommit: (repoId: string, sha: string, mode: 'soft' | 'mixed' | 'hard') =>
-    call<void>('reset_to_commit', { repoId, sha, mode }),
+  undoLastCommitInfo: (repoId: string) => call<UndoLastCommitInfo>('undo_last_commit_info', { repoId }),
+  undoLastCommit: (repoId: string, { branch, head, target }: UndoLastCommitInfo) =>
+    call<void>('undo_last_commit', { repoId, branch, head, target }),
+  resetToCommit: (repoId: string, sha: string, mode: 'soft' | 'mixed' | 'hard', branch: string | null) =>
+    call<void>('reset_to_commit', { repoId, sha, mode, branch }),
   listStashes: (repoId: string) => call<StashEntry[]>('list_stashes', { repoId }),
   createStash: (repoId: string, message?: string, includeUntracked = true) =>
     call<void>('create_stash', { repoId, message, includeUntracked }),
